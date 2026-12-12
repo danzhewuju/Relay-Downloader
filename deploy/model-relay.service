@@ -1,0 +1,29 @@
+[Unit]
+Description=Model Relay server (cache-first overseas model download relay)
+Documentation=https://github.com/your-org/model-relay
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=relay
+Group=relay
+WorkingDirectory=/var/lib/model-relay
+EnvironmentFile=-/etc/model-relay/server.env
+Environment=RUST_LOG=relay_server=info,tower_http=info
+ExecStart=/usr/local/bin/relay-server serve
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=30
+
+# Hardening (single-instance service, no privileged ports needed).
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/model-relay
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target

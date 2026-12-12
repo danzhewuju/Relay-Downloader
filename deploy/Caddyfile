@@ -1,0 +1,23 @@
+# Model Relay 部署示例（Caddy）
+#
+# relay-server 只监听 127.0.0.1:8080，公网仅暴露 Caddy 的 443/TCP。
+# 不要给下载路由加压缩或改写：客户端校验的字节必须与落盘字节一致。
+relay.example.org {
+	# 只压缩 JSON 接口；/v1/files/* 的响应必须逐字节透传。
+	@api not path /v1/files/*
+	encode @api zstd gzip
+
+	reverse_proxy 127.0.0.1:8080 {
+		# 下载是长连接流式响应，禁用响应缓冲以便及时透传。
+		flush_interval -1
+	}
+
+	# 请求体上限与服务端的清单限制保持一致（4 MiB）。
+	request_body {
+		max_size 4MB
+	}
+
+	log {
+		output file /var/log/caddy/model-relay.log
+	}
+}

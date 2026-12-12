@@ -1,0 +1,16 @@
+[package]
+name = "relay-protocol"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Wire types, manifest validation and byte-range math shared by relay-server and relay-cli"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+sha2.workspace = true
+hex.workspace = true
+chrono.workspace = true
+url.workspace = true

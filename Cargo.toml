@@ -1,0 +1,63 @@
+[workspace]
+resolver = "2"
+members = ["crates/relay-protocol", "crates/relay-server", "crates/relay-cli"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+license = "MIT"
+description = "Model Relay: cache-first overseas model download relay (server + native CLI)"
+
+[workspace.dependencies]
+relay-protocol = { path = "crates/relay-protocol" }
+
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.145"
+thiserror = "2.0.17"
+anyhow = "1.0.100"
+sha2 = "0.10.9"
+hex = "0.4.3"
+tokio = { version = "1.47.1", features = [
+    "rt-multi-thread",
+    "macros",
+    "fs",
+    "io-util",
+    "sync",
+    "time",
+    "net",
+    "signal",
+] }
+axum = { version = "0.7.9", features = ["http1", "json", "query"] }
+tower = { version = "0.5.2", features = ["util"] }
+tower-http = { version = "0.5.2", features = ["trace", "limit"] }
+tracing = "0.1.41"
+tracing-subscriber = { version = "0.3.20", features = ["env-filter", "fmt"] }
+reqwest = { version = "0.12.23", default-features = false, features = [
+    "rustls-tls-native-roots",
+    "json",
+    "stream",
+    "http2",
+] }
+rusqlite = { version = "0.31.0", features = ["bundled"] }
+argon2 = "0.5.3"
+rand = "0.8.5"
+base64 = "0.22.1"
+bytes = "1.10.1"
+chrono = { version = "0.4.42", features = ["serde", "clock"] }
+uuid = { version = "1.20.0", features = ["v4"] }
+clap = { version = "4.5.53", features = ["derive", "env"] }
+toml = "0.8.2"
+dirs = "5.0.1"
+rpassword = "7.4.0"
+indicatif = "0.17.11"
+tokio-util = { version = "0.7.18", features = ["io"] }
+futures-util = "0.3.31"
+unicode-width = "0.2.0"
+url = "2.5.7"
+async-trait = "0.1.89"
+percent-encoding = "2.3.1"
+
+[profile.release]
+lto = "thin"
+strip = true

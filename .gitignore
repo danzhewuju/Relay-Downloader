@@ -1,0 +1,8 @@
+/target
+/relay-data
+*.log
+.DS_Store
+Thumbs.db
+
+# 本地设计文档，不纳入版本库
+/doc/model-relay-design.md

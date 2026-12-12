@@ -1,0 +1,263 @@
+# Relay Downloader
+
+缓存式**下载文件中转**工具：中转服务器先从上游文件源站把文件完整取回并校验，客户端再通过多个 HTTP Range 请求把缓存拉回本地。适用于任何需要“先中转缓存、再分发下载”的文件场景，不是通用代理，也不是边下边转。
+
+本仓库是一个 Rust workspace，三个 crate：
+
+| crate | 产物 | 职责 |
+|---|---|---|
+| `relay-protocol` | 库 | API 数据类型、清单校验、路径规则、Range 计算、分段位图 |
+| `relay-server` | `relay-server` | 登录/会话、任务队列、上游取件与校验、SQLite、鉴权 Range 文件接口、缓存回收 |
+| `relay-cli` | `relay` | 首次引导、交互菜单、短命令、多连接分段下载、断点续传、整文件校验 |
+
+```
+本地客户端 relay ──HTTPS/443──► Caddy ──► relay-server 127.0.0.1:8080 ──HTTPS──► 上游文件源站
+                                        │
+                                        ├─ SQLite（账号/会话/任务/文件/对象引用）
+                                        └─ blobs/（按 SHA-256 去重的缓存对象）
+```
+
+## 已实现与边界
+
+已实现首版验收的核心能力：
+
+- 用户名密码登录、Argon2id + 独立盐、随机会话令牌（库中只存摘要）、退出/改密撤销会话、登录限速
+- 多文件清单提交（`Idempotency-Key` 幂等、账号隔离、同键异内容 409）、后台取件、摘要与长度校验、按 SHA-256 复用缓存对象
+- 就绪后发布不可变清单；`partial` 整任务 409、`removed` 410；文件级逻辑删除、墓碑重复删除 204、跨账号 404
+- 授权 Range 文件接口（200/206/416、强 ETag、`Accept-Ranges: bytes`、不压缩、流式读，不整文件入内存）
+- 客户端首次引导、菜单、`login/logout/pull/ls/get/rm/status/config`；分段并发、位图断点、同目录临时文件、单写入器、整文件 SHA-256 校验、原子重命名发布、目标冲突不覆盖、同目标单进程锁
+- 服务端重启后未完成任务重新排队、已校验文件复用、缺失缓存对象不再可下载
+- 缓存配额、磁盘余量、任务/文件数/会话期限限制；上游域名允许列表、DNS 公网地址校验、重定向逐跳复核、连接绑定已验证地址
+
+**未包含**：透明 HTTP/CONNECT 代理、边下边转、P2P、GUI、特定平台仓库适配、上游单文件断点续传。`pull` 只接受单 URL 或显式 JSON 清单；平台仓库需要先解析成固定版本的清单。
+
+## 快速开始
+
+要求：Rust 1.75+；服务器 Linux（systemd + Caddy）；客户端 Windows/macOS/Linux。
+
+### 1. 构建
+
+```bash
+cargo build --release
+# 产物：target/release/relay-server、target/release/relay
+```
+
+### 2. 部署服务器
+
+```bash
+sudo useradd --system --home /var/lib/model-relay relay
+sudo install -d -o relay -g relay /var/lib/model-relay
+sudo install -d -o relay -g relay /var/lib/model-relay/data
+sudo install -m755 target/release/relay-server /usr/local/bin/relay-server
+
+# 交互创建账号（不开放自助注册）
+sudo -u relay relay-server --data-dir /var/lib/model-relay/data user add demo
+
+sudo install -d /etc/model-relay
+sudo install -m640 -o root -g root deploy/server.env.example /etc/model-relay/server.env
+sudo editor /etc/model-relay/server.env   # 至少填写 RELAY_ALLOWED_SOURCE_HOSTS
+sudo install -m644 deploy/model-relay.service /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now model-relay
+
+sudo install -m644 deploy/Caddyfile /etc/caddy/Caddyfile  # 改域名
+sudo systemctl reload caddy
+```
+
+服务器只应把 **443/TCP** 暴露到公网；`relay-server` 默认监听 `127.0.0.1:8080`，由 Caddy 终止 TLS。Caddyfile 已排除 `/v1/files/*` 的压缩，下载字节不会被改写。
+
+管理命令：
+
+```bash
+relay-server user add demo              # 交互输入初始密码（至少 8 字符）
+relay-server user passwd demo           # 重置密码并撤销该账号全部会话
+relay-server user list
+relay-server user delete demo
+relay-server gc                         # 立即回收无引用缓存对象
+```
+
+### 3. 客户端
+
+直接运行 `relay` 进入首次引导：服务器 HTTPS 地址 → 用户名 → 隐藏输入密码 → 默认下载目录；并发与分段使用默认值（16 路、4 MB）。之后再次运行 `relay` 就是菜单：新建下载 / 浏览远端文件 / 查看任务 / 设置 / 退出。
+
+偏好命令行时：
+
+```powershell
+relay login
+relay pull "https://files.example.org/releases/v1/archive.tar.zst"
+relay status j_17
+relay get j_17                 # 同目录再次执行即续传
+relay get f_42 -j 8 -o 'D:\Temp'
+relay ls archive
+relay rm f_42 f_43             # 默认询问，默认否
+relay config
+relay logout
+```
+
+多文件清单（每个文件必须有 `path` 与 `url`，可附 `sha256`；版本化仓库请用固定版本链接）：
+
+```json
+{
+  "files": [
+    {"path": "metadata.json", "url": "https://files.example.org/revisions/abc123/metadata.json"},
+    {"path": "data/archive-00001.bin", "url": "https://files.example.org/revisions/abc123/data/archive-00001.bin"}
+  ]
+}
+```
+
+```bash
+relay pull --manifest download-source.json
+relay pull --manifest download-source.json --wait   # 等待服务端取件完成，可继续选择现在下载
+```
+
+## 命令参考
+
+| 命令 | 说明 |
+|---|---|
+| `relay` | 交互菜单；首次运行引导配置 |
+| `relay login` / `relay logout` | 登录并保存会话 / 撤销服务端会话并删除本地凭据 |
+| `relay pull <url>` | 提交单文件任务，返回 `j_…` |
+| `relay pull --manifest <file> [--wait]` | 提交多文件任务；`--wait` 等待服务端取件 |
+| `relay status j_17` | 服务端取件进度与逐文件状态 |
+| `relay ls [关键词] [--limit N] [--all]` | 列出当前账号已发布且未删除的远端文件 |
+| `relay get j_17` | 下载整个就绪任务（`partial` 时提示并可选下载剩余文件） |
+| `relay get f_42` | 仅下载一个文件 |
+| `relay get … -j 8 -o D:\Temp --single-stream --force-lock` | 本次覆盖并发/目录；单流降级；接管遗留锁 |
+| `relay rm f_42 [--yes]` | 预览后删除远端文件记录，不删除本地副本 |
+| `relay config [--show]` | 显示配置文件路径并在交互模式修改 |
+
+`-j/--jobs`、`-o/--out` 只影响本次运行。`--single-stream` 用于中间层忽略 Range（返回 200）时明确改为单流；默认情况下分段任务遇到 200 会停止并给出提示，绝不会把整个响应写到错误偏移。
+
+退出码：`0` 成功；`1` 有任何文件未完成或操作失败。
+
+## 配置
+
+| 系统 | 默认位置 | 会话保存位置 |
+|---|---|---|
+| Windows | `%APPDATA%\ModelRelay\config.toml` | Windows 凭据管理器 |
+| macOS | `~/Library/Application Support/ModelRelay/config.toml` | 钥匙串（`security`） |
+| Linux | `$XDG_CONFIG_HOME/model-relay/config.toml`，否则 `~/.config/model-relay/config.toml` | Secret Service（`secret-tool`）；不可用时仅进程内存 |
+
+```toml
+server = "https://relay.example.org"
+username = "demo"
+download_dir = 'D:\Downloads'
+jobs = 16
+chunk_mb = 4
+```
+
+优先级：**本次命令行参数 > 用户配置 > 内置默认值**。会话令牌不写入 TOML；没有可用凭据库时不会退化为明文文件，而只在当前交互进程内存中保留。`--config <路径>` 可临时指定配置文件。
+
+### 服务端环境变量
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `RELAY_LISTEN` | `127.0.0.1:8080` | 监听地址，由 Caddy 反代 |
+| `RELAY_DATA_DIR` | `./relay-data` | SQLite 与 `blobs/`、`tmp/` 根目录 |
+| `RELAY_ALLOWED_SOURCE_HOSTS` | 空（全部拒绝） | 逗号分隔；支持 `*`、`*.example.com` |
+| `RELAY_ALLOW_PRIVATE_SOURCES` | `false` | **仅本地验收**：允许 http 与私网地址 |
+| `RELAY_MAX_JOB_BYTES` | 200 GiB | 单任务字节上限 |
+| `RELAY_MAX_CACHE_BYTES` | 1 TiB | 缓存对象总大小上限 |
+| `RELAY_MAX_JOBS_IN_FLIGHT` | `2` | 同时取件的任务数 |
+| `RELAY_MAX_FILES_PER_JOB` | `5000` | 单清单文件数上限 |
+| `RELAY_MAX_ACTIVE_DOWNLOADS` | `64` | 同时流式读取文件的响应数上限 |
+| `RELAY_SESSION_TTL_SECONDS` | 30 天 | 会话有效期 |
+| `RELAY_MIN_FREE_BYTES` | 1 GiB | 取件时保留的磁盘余量 |
+| `RELAY_SOURCE_TOKENS` | 空 | `host=token,...`，只随同源请求发送，不跨重定向转发 |
+
+## API 摘要
+
+除 `POST /v1/auth/login` 与 `GET /healthz` 外均需 `Authorization: Bearer <token>`。ID 不是访问凭据：访问他人或不存在资源统一 404。
+
+| 接口 | 行为 |
+|---|---|
+| `POST /v1/auth/login` | 用户名密码 → 令牌与到期时间；错号错密同样提示，按来源+账号限速 |
+| `POST /v1/auth/logout` | 撤销当前会话，`204` |
+| `GET /v1/files?cursor=&limit=&q=` | 按缓存时间与文件 ID 稳定倒序、游标分页；只列已发布且未删除文件 |
+| `DELETE /v1/files/{id}` | 删除一条文件记录；重复删除 204；未知/他人 404；所属任务转 `partial` 或 `removed` |
+| `POST /v1/jobs` | 清单 → `202 {job_id,status}`；`Idempotency-Key` 按账号隔离 |
+| `GET /v1/jobs/{id}` | 状态、已取字节、逐文件进度与可读错误；未知总长用 `null` |
+| `GET /v1/jobs/{id}/manifest` | 仅 `ready`；`partial` 409、`removed` 410、失败 409 |
+| `GET /v1/files/{id}/meta` | 所属清单、相对路径、长度、SHA-256（`partial` 时仍有效） |
+| `HEAD /v1/files/{id}` | `Content-Length`、`Accept-Ranges`、强 `ETag`（引号包 SHA-256） |
+| `GET /v1/files/{id}` | 无 Range 200；单区间 206 精确 `Content-Range`；不可满足 416 `bytes */N` |
+
+错误体统一为 `{"error":{"code":"…","message":"…"}}`。登录成功响应中的令牌只在创建时返回一次，数据库保存其 SHA-256 摘要。
+
+## 可靠性与调度
+
+**服务端取件**：任务状态 `queued → fetching → verifying → ready`，不可恢复错误或重试耗尽进入 `failed` 并保留原因。每个文件写临时对象并流式计算 SHA-256；源站声明摘要时比对，已知长度时核对字节数；`fsync` 后原子改名进缓存，再以数据库事务发布就绪清单。按最终摘要复用磁盘对象，不按 URL 推测内容不变。服务重启时未完成任务重新排队，已校验文件保留，正在取的那个文件从头取。
+
+**本地下载**：默认每个任务 16 路并发、每段 4 MB（十进制），文件顺序处理，因此同一清单内共享这 16 路上限。所有 worker 通过有界队列把 `(偏移, 字节)` 交给唯一写入器；临时文件 `.relay-part`、位图 `.relay-part.state`、锁 `.relay-part.lock` 与目标同目录。检查点先 `fsync` 临时文件再原子替换位图；崩溃最多重下上个检查点后的分段。启动时核对清单 ID、摘要、长度、段大小与文件大小，不匹配则隔离旧进度从零开始。全部分段到齐后顺序读取临时文件校验 SHA-256，一致才在同一卷内重命名发布；目标已存在时按摘要判断跳过或报告冲突，绝不覆盖不同内容。
+
+**服务端**：SQLite 使用 WAL；HTTP 处理器只提交任务，后台按信号量取件；文件响应按偏移流式读取。逻辑删除立即隐藏并释放对象引用，磁盘回收有 5 分钟宽限且跳过仍被读取的对象，失败由周期任务重试，不会复活逻辑记录。
+
+**并发说明**：客户端下载强制 HTTP/1.1 连接池（`pool_max_idle_per_host = jobs`），每个并发分段请求独占一条活动连接，避免 HTTP/2 多路复用掩盖“单连接慢、多连接才快”的线路问题。服务端取件不走同一限制。
+
+## 安全设计
+
+- 密码 Argon2id + 每账号独立随机盐；登录失败按来源+账号滑动窗口限速；未知账号也执行一次真实哈希，避免账号枚举时序差异。
+- 会话令牌 256 位随机、库中只存 SHA-256 摘要、可过期/可撤销；改密撤销全部会话。日志不记录登录体、密码、令牌。
+- 源站策略：默认拒绝所有源；HTTPS 域名必须在允许列表；DNS 解析结果必须为公网地址并绑定到实际连接；每次重定向重新校验；禁止回环、私网、链路本地、云元数据、NAT64/6to4 等地址。日志中的源站 URL 去掉查询串（签名参数）。
+- 路径：只接受规范化相对路径，拒绝 `..`、绝对路径、盘符、Windows 保留名、非法字符、大小写折叠重名与文件/目录冲突；客户端写入前再校验并检查符号链接/目录联接逃逸；服务端缓存使用内部对象名，不用用户文件名作磁盘路径。
+- 配额：任务/文件数/缓存总量/取件并发/磁盘余量；超限拒绝新任务或中止取件并给出原因。
+
+> `RELAY_ALLOW_PRIVATE_SOURCES=1` 与 `http://127.0.0.1` 仅用于本地验收，生产环境不要启用。
+
+## 测试与验收
+
+```bash
+cargo test                 # 协议/服务端/客户端单元与集成测试
+```
+
+Windows 本地端到端（需要 Python 与 PowerShell 7，使用临时目录和本地源站）：
+
+```powershell
+pwsh -File scripts/e2e-local.ps1
+```
+
+脚本覆盖：创建账号 → API 登录并写入系统凭据 → `ls` 空列表 → `pull --manifest`（含中文路径）→ `status` → `get` 并校验三份文件 SHA-256 → `ls` → `rm --yes`（本地副本保留）→ `logout` → 匿名访问被拒。
+
+**用 aria2 做独立兼容性检查**：
+
+```bash
+TOKEN=$(curl -s -X POST https://relay.example.org/v1/auth/login \
+  -H 'content-type: application/json' \
+  -d '{"username":"demo","password":"***"}' | jq -r .token)
+relay ls    # 找到大于 4 GiB 文件的 f_…
+aria2c -x16 -s16 -k1M --header="Authorization: Bearer $TOKEN" \
+  "https://relay.example.org/v1/files/f_42" -o archive.bin
+sha256sum archive.bin   # 与 relay ls / 清单中的 SHA-256 对照
+```
+
+## 实现说明与已知边界
+
+- SQLite 驱动使用 `rusqlite`（同步、每次操作独立连接、WAL）而非 `sqlx`；对外行为与数据结构不变，单实例部署下更简单。
+- 管理员命令与 `serve` 共用一个二进制（`relay-server user add` 等），未另做独立管理工具。
+- macOS 使用系统 `security` 命令访问钥匙串，Linux 使用 `secret-tool`；两者都是平台自带工具，找不到时退化为仅进程内存会话。
+- 源站令牌通过 `RELAY_SOURCE_TOKENS` 配置，仅同源发送；没有面向多租户的源站令牌管理界面。
+- 客户端下载中若会话过期，会报错并保留断点；重新 `relay login` 后重跑同一条 `get` 即续传，不会在下载线程里弹密码。
+- 多文件清单按文件顺序下载；`jobs` 是同一时刻的活动 Range 请求上限，因此总并发不会超过设定值，但不会同时推进多个文件。
+- 目标卷上的大小写折叠冲突会被拒绝并指出条目；Unicode NFC/NFD 归一化冲突首版只做大小写检查，极少数非 NFC 文件名可能在 macOS 上冲突，发布前建议统一文件名。
+- macOS/Linux 客户端代码路径已实现，但本次交付只在 Windows 上实际构建与运行验收；发布前需在真实 macOS/Linux 机器上跑发布门槛。
+
+## 发布打包（建议）
+
+| 目标 | 形式 |
+|---|---|
+| Windows x64 | ZIP，含 `relay.exe` |
+| macOS arm64 / x64 | 分别压缩包 |
+| Linux x86_64 / arm64（glibc） | `tar.gz` |
+
+每个包附 SHA-256，并在下载页写明已验证的最低系统/glibc 版本；未实测的组合不标为支持。客户端不依赖 Rust、WSL、Docker 或 PowerShell/Bash 脚本。
+
+## 目录结构
+
+```
+crates/relay-protocol/   共享类型、路径/清单校验、Range 与分段规划
+crates/relay-server/     服务端（lib + bin）、SQLite、取件、GC、集成测试
+crates/relay-cli/        客户端（lib + bin）、配置、凭据、API、下载引擎、测试
+deploy/                  Caddyfile、systemd unit、环境变量示例
+scripts/e2e-local.ps1    本地端到端验收
+```
+
+本地设计文档保留在 `doc/model-relay-design.md`，已加入 `.gitignore`，不会提交到版本库。
