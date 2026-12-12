@@ -32,6 +32,14 @@ pub fn read_line(prompt: &str, default: Option<&str>) -> Result<String> {
     }
 }
 
+pub fn wait_for_enter() -> Result<()> {
+    let mut line = String::new();
+    if io::stdin().read_line(&mut line)? == 0 {
+        bail!("输入已结束");
+    }
+    Ok(())
+}
+
 pub fn read_password(prompt: &str) -> Result<String> {
     if !io::stdin().is_terminal() {
         bail!("当前不是交互终端，无法隐藏输入密码");

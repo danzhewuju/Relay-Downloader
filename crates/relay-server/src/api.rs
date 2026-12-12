@@ -21,9 +21,9 @@ use chrono::{DateTime, Utc};
 use relay_protocol::{
     error_codes, file_id as format_file_id, format_content_range, job_id as format_job_id,
     parse_file_id, parse_job_id, quoted_etag, ErrorPayload, FileListItem, FileListResponse,
-    FileMetaResponse, JobCreatedResponse, JobFileProgress, JobFileState, JobState,
-    JobStatusResponse, LoginRequest, LoginResponse, Manifest, ManifestFile, ManifestResponse,
-    RangeOutcome, RangeParseError,
+    FileMetaResponse, JobCreatedResponse, JobFileProgress, JobFileState, JobListItem,
+    JobListResponse, JobState, JobStatusResponse, LoginRequest, LoginResponse, Manifest,
+    ManifestFile, ManifestResponse, RangeOutcome, RangeParseError,
 };
 use serde::Deserialize;
 use tokio::io::SeekFrom;
@@ -46,7 +46,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/files", get(list_files))
         .route("/v1/files/:file_id", get(get_file).delete(delete_file))
         .route("/v1/files/:file_id/meta", get(file_meta))
-        .route("/v1/jobs", post(create_job))
+        .route("/v1/jobs", get(list_jobs).post(create_job))
         .route("/v1/jobs/:job_id", get(job_status))
         .route("/v1/jobs/:job_id/manifest", get(job_manifest))
         .layer(DefaultBodyLimit::max(4 * 1024 * 1024))
@@ -323,6 +323,50 @@ async fn create_job(
             ))
         }
     }
+}
+
+#[derive(Debug, Deserialize)]
+struct JobsQuery {
+    cursor: Option<String>,
+    limit: Option<u32>,
+}
+
+async fn list_jobs(
+    State(state): State<Arc<AppState>>,
+    user: AuthUser,
+    Query(query): Query<JobsQuery>,
+) -> Result<Json<JobListResponse>, ApiError> {
+    let limit = query.limit.unwrap_or(50).clamp(1, 100);
+    let before = query
+        .cursor
+        .as_deref()
+        .map(|cursor| {
+            parse_job_id(cursor).ok_or_else(|| {
+                ApiError::bad_request("invalid_cursor", "分页游标无效，请从第一页重新开始")
+            })
+        })
+        .transpose()?;
+    let db = state.db.clone();
+    let mut rows = db_call(move || db.list_jobs(user.user_id, before, limit + 1)).await?;
+    let next_cursor = if rows.len() > limit as usize {
+        rows.truncate(limit as usize);
+        rows.last().map(|row| format_job_id(row.id))
+    } else {
+        None
+    };
+    let jobs = rows
+        .into_iter()
+        .map(|row| JobListItem {
+            job_id: format_job_id(row.id),
+            status: JobState::from_db(&row.status).unwrap_or(JobState::Queued),
+            first_path: row.first_path,
+            file_count: row.file_count,
+            bytes_done: row.bytes_done,
+            bytes_total: row.bytes_total,
+            created_at: to_datetime(row.created_at),
+        })
+        .collect();
+    Ok(Json(JobListResponse { jobs, next_cursor }))
 }
 
 async fn job_status(

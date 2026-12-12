@@ -144,14 +144,20 @@ pub async fn download_manifest(
         multi.set_draw_target(ProgressDrawTarget::hidden());
     }
     let mut summary = DownloadSummary::default();
-    for (file, target) in files.iter().zip(targets.iter()) {
+    for (index, (file, target)) in files.iter().zip(&targets).enumerate() {
+        if options.progress {
+            println!("下载到本机 [{}/{}]：{}", index + 1, files.len(), file.path);
+        }
         let bar = multi.add(ProgressBar::new(file.size));
         let style = ProgressStyle::with_template(
-            "{prefix:.bold} {bar:36.cyan/blue} {decimal_bytes}/{decimal_total_bytes}",
+            "{wide_bar:.cyan/blue} {percent:>3}% {bytes}/{total_bytes} {bytes_per_sec} 剩余 {eta} {msg}",
         )
-        .unwrap_or_else(|_| ProgressStyle::default_bar());
+        .expect("download progress style");
         bar.set_style(style);
-        bar.set_prefix(short_label(&file.path));
+        if options.progress {
+            bar.enable_steady_tick(Duration::from_millis(250));
+            bar.set_message("准备中");
+        }
         let outcome = download_one(api, file, target, options, &bar).await;
         match outcome {
             Ok(outcome) => {
@@ -316,12 +322,15 @@ async fn segmented(
         .map(|(_, chunk)| chunk.len)
         .sum();
     bar.set_position(completed.min(file.size));
+    // Previously saved bytes affect completeness, not this session's speed.
+    bar.reset_eta();
     if completed >= file.size {
         temp.sync_all().await?;
         drop(temp);
         return verify_and_publish(file, target, artifacts, bar).await;
     }
 
+    bar.set_message("下载中");
     let (sender, receiver) = mpsc::channel::<WriterMsg>(64);
     let aborted = Arc::new(AtomicBool::new(false));
     let concurrency = Arc::new(tokio::sync::Semaphore::new(options.jobs));
@@ -419,6 +428,7 @@ async fn verify_and_publish(
     artifacts: &Artifacts,
     bar: &ProgressBar,
 ) -> Result<FileOutcome, DownloadError> {
+    bar.set_message("校验文件中");
     let actual = hash_file(&artifacts.temp)
         .await
         .map_err(|error| DownloadError::Message(format!("{error:#}")))?;
@@ -510,6 +520,7 @@ async fn single_stream_once(
     let mut handle = tokio::fs::File::create(&artifacts.temp).await?;
     let mut hasher = Sha256::new();
     let mut written = 0u64;
+    bar.set_message("下载中");
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {
         let bytes = chunk
@@ -519,6 +530,7 @@ async fn single_stream_once(
         written += bytes.len() as u64;
         bar.set_position(written.min(file.size));
     }
+    bar.set_message("校验文件中");
     handle.sync_all().await?;
     drop(handle);
     if written != file.size {
@@ -1045,19 +1057,6 @@ async fn hash_file(path: &Path) -> Result<String> {
     .await
     .map_err(|error| anyhow!("哈希任务失败：{error}"))?
     .with_context(|| format!("读取文件失败：{display}"))
-}
-
-fn short_label(path: &str) -> String {
-    let name = path.rsplit('/').next().unwrap_or(path);
-    let mut label = String::new();
-    for character in name.chars() {
-        if label.chars().count() >= 28 {
-            label.push('…');
-            break;
-        }
-        label.push(character);
-    }
-    label
 }
 
 #[cfg(windows)]

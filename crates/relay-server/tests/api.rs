@@ -220,6 +220,110 @@ async fn wait_until(mut condition: impl FnMut() -> bool) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn job_list_is_account_scoped_and_pages_newest_first() {
+    let env = setup().await;
+    let token = login(&env, USER, PASSWORD).await.unwrap();
+    let other_token = login(&env, OTHER_USER, OTHER_PASSWORD).await.unwrap();
+    let endpoint = format!("{}/v1/jobs", env.base);
+
+    assert_eq!(
+        env.client.get(&endpoint).send().await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let list = |token: &str| env.client.get(&endpoint).bearer_auth(token);
+    let empty: relay_protocol::JobListResponse = list(&token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(empty.jobs.is_empty());
+    assert!(empty.next_cursor.is_none());
+
+    let valid = json!({"files": [
+        {"path": "模型/config.json", "url": format!("{}/config.json", env.upstream_base)},
+        {"path": "模型/empty.bin", "url": format!("{}/empty.bin", env.upstream_base)}
+    ]});
+    let missing = json!({"files": [
+        {"path": "missing.bin", "url": format!("{}/missing.bin", env.upstream_base)}
+    ]});
+    let (code, oldest) = submit(&env, &token, &valid, None).await;
+    assert_eq!(code, StatusCode::ACCEPTED);
+    let (code, foreign) = submit(&env, &other_token, &valid, None).await;
+    assert_eq!(code, StatusCode::ACCEPTED);
+    let (code, newest) = submit(&env, &token, &missing, None).await;
+    assert_eq!(code, StatusCode::ACCEPTED);
+    let oldest = oldest["job_id"].as_str().unwrap();
+    let foreign = foreign["job_id"].as_str().unwrap();
+    let newest = newest["job_id"].as_str().unwrap();
+    assert_eq!(wait_ready(&env, &token, oldest).await["status"], "ready");
+    assert_eq!(wait_ready(&env, &token, newest).await["status"], "failed");
+
+    let first: relay_protocol::JobListResponse = list(&token)
+        .query(&[("limit", 1)])
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(first.jobs.len(), 1);
+    assert_eq!(first.jobs[0].job_id, newest);
+    assert_eq!(first.jobs[0].status, relay_protocol::JobState::Failed);
+    assert_eq!(first.jobs[0].bytes_total, None);
+
+    let cursor = first.next_cursor.unwrap();
+    // A newly submitted job must not shift the next page or repeat an item.
+    assert_eq!(
+        submit(&env, &token, &missing, None).await.0,
+        StatusCode::ACCEPTED
+    );
+    let second: relay_protocol::JobListResponse = list(&token)
+        .query(&[("limit", "1"), ("cursor", cursor.as_str())])
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(second.next_cursor.is_none());
+    assert_eq!(second.jobs.len(), 1);
+    let job = &second.jobs[0];
+    assert_eq!(job.job_id, oldest);
+    assert_eq!(job.status, relay_protocol::JobState::Ready);
+    assert_eq!(job.first_path.as_deref(), Some("模型/config.json"));
+    assert_eq!(job.file_count, 2);
+    assert_eq!(job.bytes_done, 4096);
+    assert_eq!(job.bytes_total, Some(4096));
+
+    let other: relay_protocol::JobListResponse = list(&other_token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(other.jobs.len(), 1);
+    assert_eq!(other.jobs[0].job_id, foreign);
+    let invalid = list(&token)
+        .query(&[("cursor", "f_1")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(error_code(&invalid.json().await.unwrap()), "invalid_cursor");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn full_cache_download_delete_flow() {
     let env = setup().await;
     let token = login(&env, USER, PASSWORD).await.expect("login");
@@ -703,6 +807,23 @@ async fn check_fetching_lengths(last_has_length: bool) {
     assert_eq!(job["status"], "fetching");
     assert_eq!(job["files"][0]["status"], "done");
     assert_eq!(job["bytes_total"].as_u64(), last_has_length.then_some(6));
+    let list: relay_protocol::JobListResponse = env
+        .client
+        .get(format!("{}/v1/jobs", env.base))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(list.jobs.len(), 1);
+    assert_eq!(list.jobs[0].job_id, job_id);
+    assert_eq!(list.jobs[0].status, relay_protocol::JobState::Fetching);
+    assert_eq!(list.jobs[0].bytes_done, 3);
+    assert_eq!(list.jobs[0].bytes_total, last_has_length.then_some(6));
     release_last.send(()).expect("release last response");
 
     let job = wait_ready(&env, &token, job_id).await;

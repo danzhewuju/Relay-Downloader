@@ -23,9 +23,9 @@ pub use range::{format_content_range, parse_range, ByteRange, RangeOutcome, Rang
 pub use types::{
     error_codes, is_sha256_hex, quoted_etag, validate_source_url, ApiErrorInfo, ErrorPayload,
     FileListItem, FileListResponse, FileMetaResponse, FileSpec, JobCreatedResponse,
-    JobFileProgress, JobFileState, JobState, JobStatusResponse, LoginRequest, LoginResponse,
-    Manifest, ManifestError, ManifestFile, ManifestResponse, DEFAULT_SESSION_SECONDS,
-    MAX_MANIFEST_FILES,
+    JobFileProgress, JobFileState, JobListItem, JobListResponse, JobState, JobStatusResponse,
+    LoginRequest, LoginResponse, Manifest, ManifestError, ManifestFile, ManifestResponse,
+    DEFAULT_SESSION_SECONDS, MAX_MANIFEST_FILES,
 };
 
 /// Format a byte count using binary units, matching the CLI table style.

@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use relay_protocol::{
-    ErrorPayload, FileListResponse, FileMetaResponse, JobCreatedResponse, JobStatusResponse,
-    LoginRequest, LoginResponse, Manifest, ManifestResponse,
+    ErrorPayload, FileListResponse, FileMetaResponse, JobCreatedResponse, JobListResponse,
+    JobStatusResponse, LoginRequest, LoginResponse, Manifest, ManifestResponse,
 };
 use reqwest::header::{ACCEPT_ENCODING, RANGE};
 use reqwest::{Client, RequestBuilder, Response, StatusCode};
@@ -242,6 +242,21 @@ impl ApiClient {
             .header("idempotency-key", idempotency_key)
             .header(ACCEPT_ENCODING, "identity")
             .json(manifest);
+        self.send_json(request).await
+    }
+
+    pub async fn list_jobs(
+        &self,
+        cursor: Option<&str>,
+        limit: u32,
+    ) -> Result<JobListResponse, ApiError> {
+        let mut request = self
+            .client
+            .get(self.endpoint("/v1/jobs"))
+            .query(&[("limit", limit)]);
+        if let Some(cursor) = cursor {
+            request = request.query(&[("cursor", cursor)]);
+        }
         self.send_json(request).await
     }
 

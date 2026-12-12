@@ -340,6 +340,24 @@ pub struct JobCreatedResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JobListItem {
+    pub job_id: String,
+    pub status: JobState,
+    pub first_path: Option<String>,
+    pub file_count: u64,
+    pub bytes_done: u64,
+    pub bytes_total: Option<u64>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JobListResponse {
+    pub jobs: Vec<JobListItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JobFileProgress {
     pub path: String,
     pub size: Option<u64>,

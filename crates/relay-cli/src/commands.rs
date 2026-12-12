@@ -2,16 +2,18 @@
 //! and the interactive menu. Every command resolves configuration first and
 //! never writes session tokens into TOML.
 
-use std::io::Write;
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
+use indicatif::{ProgressBar, ProgressStyle};
 use rand::RngCore;
 use relay_protocol::{
-    format_size, parse_file_id, parse_job_id, FileSpec, JobCreatedResponse, JobState,
-    JobStatusResponse, Manifest, ManifestResponse, MAX_MANIFEST_FILES,
+    format_size, parse_file_id, parse_job_id, FileSpec, JobCreatedResponse, JobFileState,
+    JobListItem, JobState, JobStatusResponse, Manifest, ManifestResponse, MAX_MANIFEST_FILES,
 };
+use reqwest::StatusCode;
 use url::Url;
 
 use crate::api::ApiClient;
@@ -392,59 +394,129 @@ fn job_state_label(state: JobState) -> &'static str {
     }
 }
 
-async fn wait_job_ready(api: &ApiClient, job_id: &str) -> Result<JobStatusResponse> {
-    let animated = ui::is_interactive_terminal();
-    let mut last_line = String::new();
-    loop {
-        let status = api
-            .job_status(job_id)
-            .await
-            .map_err(|error| anyhow!("查询任务失败：{error}"))?;
-        match status.status {
-            JobState::Ready | JobState::Partial => {
-                if animated {
-                    println!();
-                }
-                return Ok(status);
-            }
-            JobState::Failed => {
-                if animated {
-                    println!();
-                }
-                bail!(
-                    "服务端取件失败：{}",
-                    status
-                        .error
-                        .unwrap_or_else(|| String::from("服务器未提供原因"))
-                );
-            }
-            JobState::Removed => {
-                if animated {
-                    println!();
-                }
-                bail!("任务的全部文件已被删除，无法下载");
-            }
-            state => {
-                let total = status
-                    .bytes_total
-                    .map(format_size)
-                    .unwrap_or_else(|| String::from("未知"));
-                let text = format!(
-                    "{}：{} / {}",
-                    job_state_label(state),
-                    format_size(status.bytes_done),
-                    total
-                );
-                if animated {
-                    print!("\r{text}");
-                    std::io::stdout().flush().ok();
-                } else if text != last_line {
-                    println!("{text}");
-                }
-                last_line = text;
-                tokio::time::sleep(Duration::from_secs(1)).await;
-            }
+#[derive(Default)]
+struct FetchSpeed {
+    samples: VecDeque<(Instant, u64)>,
+}
+
+impl FetchSpeed {
+    fn sample(&mut self, now: Instant, bytes: u64, state: JobState) -> Option<u64> {
+        if state != JobState::Fetching {
+            self.samples.clear();
+            return None;
         }
+        if self.samples.back().is_some_and(|&(_, last)| bytes < last) {
+            // A source retry starts the current file from the beginning.
+            self.samples.clear();
+        }
+        self.samples.push_back((now, bytes));
+        while self.samples.len() > 2 && now - self.samples[0].0 > Duration::from_secs(5) {
+            self.samples.pop_front();
+        }
+        let (start, previous) = self.samples[0];
+        let elapsed = (now - start).as_secs_f64();
+        (elapsed > 0.0).then(|| ((bytes - previous) as f64 / elapsed).round() as u64)
+    }
+}
+
+fn format_job_bytes(done: u64, total: Option<u64>) -> String {
+    match total {
+        Some(total) if total > 0 => format!(
+            "{} / {} ({:.1}%)",
+            format_size(done),
+            format_size(total),
+            100.0 * done.min(total) as f64 / total as f64
+        ),
+        Some(total) => format!("{} / {}", format_size(done), format_size(total)),
+        None => format!("{} / 总大小未知", format_size(done)),
+    }
+}
+
+fn format_eta(done: u64, total: Option<u64>, speed: u64) -> Option<String> {
+    let remaining = total?.checked_sub(done)?;
+    if speed == 0 || remaining == 0 {
+        return None;
+    }
+    let seconds = remaining / speed + u64::from(remaining % speed != 0);
+    Some(format!(
+        "{:02}:{:02}:{:02}",
+        seconds / 3600,
+        seconds / 60 % 60,
+        seconds % 60
+    ))
+}
+
+fn fetch_progress_line(status: &JobStatusResponse, speed: Option<u64>) -> String {
+    let mut line = format!(
+        "{} · {}",
+        job_state_label(status.status),
+        format_job_bytes(status.bytes_done, status.bytes_total)
+    );
+    if status.status == JobState::Fetching {
+        match speed {
+            Some(speed) => {
+                line.push_str(&format!(" · {}/s", format_size(speed)));
+                if let Some(eta) = format_eta(status.bytes_done, status.bytes_total, speed) {
+                    line.push_str(&format!(" · 预计剩余 {eta}"));
+                }
+            }
+            None => line.push_str(" · 正在测速…"),
+        }
+    }
+    line
+}
+
+fn fetch_progress_bar() -> ProgressBar {
+    if !ui::is_interactive_terminal() {
+        return ProgressBar::hidden();
+    }
+    let bar = ProgressBar::new_spinner();
+    bar.set_style(ProgressStyle::with_template("{spinner:.cyan} {msg}").expect("progress style"));
+    bar
+}
+
+async fn read_job_status(api: &ApiClient, id: &str) -> Result<JobStatusResponse> {
+    api.job_status(id)
+        .await
+        .with_context(|| format!("查询任务 {id} 失败"))
+}
+
+async fn track_job(
+    api: &ApiClient,
+    mut status: JobStatusResponse,
+    bar: &ProgressBar,
+) -> Result<JobStatusResponse> {
+    let mut speed_meter = FetchSpeed::default();
+    let mut last_line = String::new();
+    while !status.status.is_terminal() {
+        let speed = speed_meter.sample(Instant::now(), status.bytes_done, status.status);
+        let line = fetch_progress_line(&status, speed);
+        if !bar.is_hidden() {
+            bar.set_message(line);
+            bar.tick();
+        } else if line != last_line {
+            println!("{line}");
+            last_line = line;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        status = read_job_status(api, &status.job_id).await?;
+    }
+    Ok(status)
+}
+
+async fn wait_job_ready(api: &ApiClient, job_id: &str) -> Result<JobStatusResponse> {
+    let status = read_job_status(api, job_id).await?;
+    let bar = fetch_progress_bar();
+    let result = track_job(api, status, &bar).await;
+    bar.finish_and_clear();
+    let status = result?;
+    match status.status {
+        JobState::Ready | JobState::Partial => Ok(status),
+        JobState::Removed => bail!("任务的全部文件已被删除，无法下载"),
+        _ => bail!(
+            "服务端取件失败：{}",
+            status.error.as_deref().unwrap_or("服务器未提供原因")
+        ),
     }
 }
 
@@ -826,20 +898,17 @@ async fn status(globals: &Globals, id: &str) -> Result<i32> {
         bail!("请提供任务 ID（j_…）");
     }
     let session = Session::open(globals, ui::is_interactive_terminal()).await?;
-    let status = session
-        .api
-        .job_status(id)
-        .await
-        .map_err(|error| anyhow!("{error}"))?;
+    let status = read_job_status(&session.api, id).await?;
+    print_job_details(&status);
+    Ok(0)
+}
+
+fn print_job_details(status: &JobStatusResponse) {
     println!(
-        "任务 {}  状态：{}  已取：{} / {}",
+        "任务 {} · {} · {}",
         status.job_id,
         job_state_label(status.status),
-        format_size(status.bytes_done),
-        status
-            .bytes_total
-            .map(format_size)
-            .unwrap_or_else(|| String::from("未知"))
+        format_job_bytes(status.bytes_done, status.bytes_total)
     );
     if let Some(error) = &status.error {
         println!("错误：{error}");
@@ -858,10 +927,10 @@ async fn status(globals: &Globals, id: &str) -> Result<i32> {
                     .unwrap_or_else(|| String::from("未知")),
                 format_size(file.bytes_done),
                 match file.status {
-                    relay_protocol::JobFileState::Pending => "等待",
-                    relay_protocol::JobFileState::Fetching => "取件中",
-                    relay_protocol::JobFileState::Done => "完成",
-                    relay_protocol::JobFileState::Failed => "失败",
+                    JobFileState::Pending => "等待",
+                    JobFileState::Fetching => "取件中",
+                    JobFileState::Done => "完成",
+                    JobFileState::Failed => "失败",
                 }
                 .to_owned(),
                 file.error.clone().unwrap_or_default(),
@@ -869,7 +938,6 @@ async fn status(globals: &Globals, id: &str) -> Result<i32> {
         })
         .collect();
     ui::print_table(&["相对路径", "大小", "已取", "状态", "错误"], &rows);
-    Ok(0)
 }
 
 // ---------------------------------------------------------------------------
@@ -1105,48 +1173,208 @@ async fn menu_browse(session: &Session) -> Result<()> {
     Ok(())
 }
 
-async fn menu_view_job(session: &Session) -> Result<()> {
-    let id = ui::read_line("输入任务 ID（j_…）", None)?;
-    if parse_job_id(&id).is_none() {
-        bail!("任务 ID 应以 j_ 开头");
-    }
-    let status = session
-        .api
-        .job_status(&id)
-        .await
-        .map_err(|error| anyhow!("{error}"))?;
-    println!(
-        "任务 {}  状态：{}  已取：{} / {}",
-        status.job_id,
-        job_state_label(status.status),
-        format_size(status.bytes_done),
-        status
-            .bytes_total
-            .map(format_size)
-            .unwrap_or_else(|| String::from("未知"))
-    );
-    if let Some(error) = &status.error {
-        println!("错误：{error}");
-    }
-    let rows: Vec<Vec<String>> = status
-        .files
-        .iter()
-        .map(|file| {
+const JOBS_PER_PAGE: u32 = 15;
+
+fn job_list_rows(jobs: &[JobListItem]) -> Vec<Vec<String>> {
+    jobs.iter()
+        .enumerate()
+        .map(|(index, job)| {
+            let mut name = ui::truncate(job.first_path.as_deref().unwrap_or("（无文件）"), 48);
+            if job.file_count > 1 {
+                name.push_str(&format!("（共 {} 个）", job.file_count));
+            }
             vec![
-                ui::truncate(&file.path, 48),
-                file.size
-                    .map(format_size)
-                    .unwrap_or_else(|| String::from("未知")),
-                format_size(file.bytes_done),
-                file.status.as_str().to_owned(),
+                (index + 1).to_string(),
+                job.job_id.clone(),
+                name,
+                job_state_label(job.status).to_owned(),
+                format_job_bytes(job.bytes_done, job.bytes_total),
             ]
         })
-        .collect();
-    ui::print_table(&["相对路径", "大小", "已取", "状态"], &rows);
-    if status.status == JobState::Ready && ui::confirm("现在下载这个任务？", true)? {
+        .collect()
+}
+
+async fn menu_view_job(session: &Session) -> Result<()> {
+    let mut cursors: Vec<Option<String>> = vec![None];
+    loop {
+        let page = match session
+            .api
+            .list_jobs(cursors.last().and_then(Option::as_deref), JOBS_PER_PAGE)
+            .await
+        {
+            Ok(page) => page,
+            Err(error)
+                if matches!(
+                    error.status,
+                    Some(StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED)
+                ) =>
+            {
+                bail!("当前服务器不支持任务列表，请升级服务端；已知任务 ID 时仍可运行 relay status <任务 ID>");
+            }
+            Err(error) => return Err(error).context("无法加载任务列表"),
+        };
+        if page.jobs.is_empty() && cursors.len() == 1 {
+            println!("当前账号暂无任务。可在主菜单选择「新建下载」。");
+            return Ok(());
+        }
+        println!("\n任务列表 · 第 {} 页（最新在前）", cursors.len());
+        ui::print_table(
+            &["序号", "任务 ID", "文件", "状态", "服务端取件进度"],
+            &job_list_rows(&page.jobs),
+        );
+        let mut prompt = String::from("输入序号查看详情");
+        if cursors.len() > 1 {
+            prompt.push_str(" / p 上一页");
+        }
+        if page.next_cursor.is_some() {
+            prompt.push_str(" / n 下一页");
+        }
+        prompt.push_str(" / r 刷新 / 0 返回主菜单");
+        loop {
+            let choice = ui::read_line(&prompt, Some("0"))?;
+            match choice.to_ascii_lowercase().as_str() {
+                "0" => return Ok(()),
+                "r" => {
+                    cursors.truncate(1);
+                    break;
+                }
+                "p" if cursors.len() > 1 => {
+                    cursors.pop();
+                    break;
+                }
+                "n" if page.next_cursor.is_some() => {
+                    cursors.push(page.next_cursor);
+                    break;
+                }
+                _ => {
+                    let selected = choice
+                        .parse::<usize>()
+                        .ok()
+                        .and_then(|index| index.checked_sub(1))
+                        .and_then(|index| page.jobs.get(index));
+                    if let Some(job) = selected {
+                        if let Err(error) = menu_job_details(session, &job.job_id).await {
+                            eprintln!("错误：{error:#}");
+                        }
+                        break;
+                    }
+                    println!("无效选项，请输入本页显示的序号或操作。");
+                }
+            }
+        }
+    }
+}
+
+async fn menu_job_details(session: &Session, id: &str) -> Result<()> {
+    let mut status = read_job_status(&session.api, id).await?;
+    println!();
+    print_job_details(&status);
+    if !status.status.is_terminal() {
+        println!("正在实时跟踪服务端取件。按回车返回列表，服务器上的任务会继续运行。");
+        let bar = fetch_progress_bar();
+        // Keep the same line read if the job finishes first; don't leave a
+        // background stdin reader to consume the next menu response.
+        let mut back = tokio::task::spawn_blocking(ui::wait_for_enter);
+        let result = tokio::select! {
+            biased;
+            input = &mut back => {
+                bar.finish_and_clear();
+                input??;
+                return Ok(());
+            }
+            result = track_job(&session.api, status, &bar) => result,
+        };
+        bar.finish_and_clear();
+        let finished = match result {
+            Ok(final_status) => {
+                println!();
+                print_job_details(&final_status);
+                Some(final_status)
+            }
+            Err(error) => {
+                eprintln!("实时跟踪中断：{error:#}");
+                None
+            }
+        };
+        if finished
+            .as_ref()
+            .is_some_and(|job| job.status == JobState::Ready)
+        {
+            println!("服务端取件完成。按回车继续选择是否下载到本机。");
+        } else {
+            println!("按回车返回任务列表。");
+        }
+        back.await??;
+        match finished {
+            Some(job) if job.status == JobState::Ready => status = job,
+            _ => return Ok(()),
+        }
+    }
+    if status.status == JobState::Ready {
         let options = session.download_options(None, None, false, false)?;
-        let summary = download_job(&session.api, &id, &options).await?;
-        finish_downloads(&summary)?;
+        if ui::confirm(&format!("下载到本机 {}？", options.dir.display()), false)? {
+            let summary = download_job(&session.api, id, &options).await?;
+            finish_downloads(&summary)?;
+        }
+    } else {
+        println!("按回车返回任务列表。");
+        ui::wait_for_enter()?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod job_view_tests {
+    use super::*;
+
+    #[test]
+    fn fetch_speed_counts_only_bytes_transferred_since_sampling() {
+        let mut meter = FetchSpeed::default();
+        let start = Instant::now();
+        let sample = |meter: &mut FetchSpeed, seconds, bytes| {
+            meter.sample(
+                start + Duration::from_secs(seconds),
+                bytes,
+                JobState::Fetching,
+            )
+        };
+        assert_eq!(sample(&mut meter, 0, 10_000), None);
+        assert_eq!(sample(&mut meter, 1, 12_000), Some(2_000));
+        assert_eq!(sample(&mut meter, 2, 12_000), Some(1_000));
+        assert_eq!(sample(&mut meter, 8, 12_000), Some(0));
+        assert_eq!(sample(&mut meter, 9, 1_000), None); // retry reset
+        assert_eq!(sample(&mut meter, 10, 3_000), Some(2_000));
+        assert_eq!(
+            meter.sample(start + Duration::from_secs(11), 3_000, JobState::Verifying),
+            None
+        );
+        assert_eq!(sample(&mut meter, 12, 3_000), None);
+    }
+
+    #[test]
+    fn unknown_total_shows_speed_without_percentage_or_eta() {
+        let mut status = JobStatusResponse {
+            job_id: "j_1".into(),
+            status: JobState::Fetching,
+            bytes_done: 1024,
+            bytes_total: None,
+            files: vec![],
+            error: None,
+            manifest_id: None,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        };
+        let line = fetch_progress_line(&status, Some(2048));
+        assert!(line.contains("总大小未知"));
+        assert!(line.contains("2.0 KiB/s"));
+        assert!(!line.contains('%'));
+        assert!(!line.contains("预计剩余"));
+
+        status.bytes_total = Some(4096);
+        let line = fetch_progress_line(&status, Some(2048));
+        assert!(line.contains("25.0%"));
+        assert!(line.contains("预计剩余 00:00:02"));
+        assert!(!fetch_progress_line(&status, Some(0)).contains("预计剩余"));
+        assert!(fetch_progress_line(&status, None).contains("正在测速"));
+    }
 }

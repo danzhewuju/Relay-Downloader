@@ -55,6 +55,17 @@ pub struct JobRow {
     pub updated_at: i64,
 }
 
+#[derive(Debug)]
+pub struct JobSummaryRow {
+    pub id: i64,
+    pub status: String,
+    pub first_path: Option<String>,
+    pub file_count: u64,
+    pub bytes_done: u64,
+    pub bytes_total: Option<u64>,
+    pub created_at: i64,
+}
+
 #[derive(Debug, Clone)]
 pub struct JobFileRow {
     pub id: i64,
@@ -428,6 +439,40 @@ impl Database {
         }
         tx.commit()?;
         Ok(CreateJobOutcome::Created(job_id))
+    }
+
+    pub fn list_jobs(
+        &self,
+        user_id: i64,
+        before: Option<i64>,
+        limit: u32,
+    ) -> DbResult<Vec<JobSummaryRow>> {
+        let conn = self.conn()?;
+        // Bound the jobs first, then read file metadata only for this page.
+        let mut stmt = conn.prepare(
+            "SELECT j.id, j.status, j.created_at,
+                    (SELECT path FROM job_files WHERE job_id = j.id ORDER BY id LIMIT 1),
+                    COUNT(f.id), COALESCE(SUM(MAX(f.bytes_done, 0)), 0),
+                    COALESCE(j.total_bytes,
+                        CASE WHEN COUNT(f.size) = COUNT(f.id) THEN SUM(MAX(f.size, 0)) END)
+             FROM (SELECT id, status, created_at, total_bytes FROM jobs
+                   WHERE user_id = ?1 AND id <= ?2 ORDER BY id DESC LIMIT ?3) AS j
+             LEFT JOIN job_files f ON f.job_id = j.id
+             GROUP BY j.id ORDER BY j.id DESC",
+        )?;
+        let max_id = before.map_or(i64::MAX, |id| id.saturating_sub(1));
+        let rows = stmt.query_map(params![user_id, max_id, limit], |row| {
+            Ok(JobSummaryRow {
+                id: row.get(0)?,
+                status: row.get(1)?,
+                created_at: row.get(2)?,
+                first_path: row.get(3)?,
+                file_count: row.get::<_, i64>(4)? as u64,
+                bytes_done: row.get::<_, i64>(5)?.max(0) as u64,
+                bytes_total: row.get::<_, Option<i64>>(6)?.map(|n| n.max(0) as u64),
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
     }
 
     pub fn get_job(&self, user_id: i64, job_id: i64) -> DbResult<Option<JobRow>> {
