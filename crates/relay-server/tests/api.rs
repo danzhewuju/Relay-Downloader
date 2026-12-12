@@ -29,6 +29,7 @@ struct TestEnv {
     base: String,
     upstream_base: String,
     package_dir: std::path::PathBuf,
+    user_id: i64,
     client: Client,
     relay_task: JoinHandle<()>,
     upstream_task: JoinHandle<()>,
@@ -99,7 +100,7 @@ async fn setup() -> TestEnv {
     });
 
     let hash = auth::hash_password(PASSWORD).expect("hash");
-    state
+    let user_id = state
         .db
         .add_user(USER, &hash, Utc::now().timestamp())
         .expect("user");
@@ -113,6 +114,7 @@ async fn setup() -> TestEnv {
         base: format!("http://{relay_addr}"),
         upstream_base: format!("http://{upstream_addr}"),
         package_dir,
+        user_id,
         client: Client::builder()
             .timeout(Duration::from_secs(30))
             .build()
@@ -235,20 +237,19 @@ async fn full_cache_download_delete_flow() {
     assert_eq!(job["status"], "ready", "{job}");
     assert_eq!(job["bytes_total"].as_u64(), Some(1_500_000 + 4096));
 
-    // The package view exposes the same bytes under a manageable path.
-    let user_package_dir = std::fs::read_dir(&env.package_dir)
-        .expect("package root")
-        .map(|entry| entry.expect("entry").path())
-        .find(|path| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .map(|name| name.ends_with("_demo"))
-                .unwrap_or(false)
-        })
-        .expect("package user directory");
-    let job_package_dir = user_package_dir.join(job_id.as_str());
+    // The optional package view is populated after the API reports `ready`.
+    // Wait for the files, including creation of the user and job directories.
+    let job_package_dir = env
+        .package_dir
+        .join(format!("{}_{USER}", env.user_id))
+        .join(&job_id);
     let packaged_model = job_package_dir.join("weights/model.bin");
-    wait_until(|| packaged_model.exists()).await;
+    let packaged_config = job_package_dir.join("config.json");
+    let packaged_empty = job_package_dir.join("中文 目录/空文件.bin");
+    wait_until(|| {
+        packaged_model.is_file() && packaged_config.is_file() && packaged_empty.is_file()
+    })
+    .await;
     assert_eq!(
         std::fs::read(&packaged_model).expect("packaged model"),
         payload(1_500_000, 7)
