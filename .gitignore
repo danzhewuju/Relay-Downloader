@@ -1,5 +1,6 @@
 /target
 /relay-data
+/.env
 *.log
 .DS_Store
 Thumbs.db

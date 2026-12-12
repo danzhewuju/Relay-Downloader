@@ -547,8 +547,19 @@ impl Database {
     pub fn set_file_fetching(&self, file_id: i64) -> DbResult<()> {
         let conn = self.conn()?;
         conn.execute(
-            "UPDATE job_files SET status = 'fetching', error = NULL, bytes_done = 0 WHERE id = ?1",
+            "UPDATE job_files SET status = 'fetching', error = NULL, size = NULL, bytes_done = 0
+             WHERE id = ?1",
             params![file_id],
+        )?;
+        Ok(())
+    }
+
+    /// Record the current response's advertised length for progress only.
+    pub fn set_file_size(&self, file_id: i64, size: i64) -> DbResult<()> {
+        let conn = self.conn()?;
+        conn.execute(
+            "UPDATE job_files SET size = ?1 WHERE id = ?2 AND status = 'fetching'",
+            params![size, file_id],
         )?;
         Ok(())
     }
@@ -614,7 +625,7 @@ impl Database {
             rows.collect::<Result<Vec<_>, _>>()?
         };
         tx.execute(
-            "UPDATE job_files SET status = 'pending', bytes_done = 0, error = NULL
+            "UPDATE job_files SET status = 'pending', size = NULL, bytes_done = 0, error = NULL
              WHERE status IN ('fetching', 'pending')",
             [],
         )?;
@@ -1067,12 +1078,30 @@ mod tests {
     }
 
     #[test]
+    fn a_new_fetch_attempt_clears_the_previous_length_and_progress() {
+        let (_dir, db) = db();
+        let user = add_user(&db, "demo");
+        let job = create_job(&db, user);
+        let file = db.get_job_files(job).unwrap().remove(0);
+        db.set_file_fetching(file.id).unwrap();
+        db.set_file_size(file.id, 1000).unwrap();
+        db.set_file_progress(file.id, 123).unwrap();
+
+        db.set_file_fetching(file.id).unwrap();
+        let file_row = db.get_job_file(job, "a.bin").unwrap().unwrap();
+        assert_eq!(file_row.status, "fetching");
+        assert_eq!(file_row.size, None);
+        assert_eq!(file_row.bytes_done, 0);
+    }
+
+    #[test]
     fn recovery_requeues_unfinished_jobs_and_resets_the_in_flight_file() {
         let (_dir, db) = db();
         let user = add_user(&db, "demo");
         let job = create_job(&db, user);
         let file = db.get_job_files(job).unwrap().remove(0);
         db.set_file_fetching(file.id).unwrap();
+        db.set_file_size(file.id, 1000).unwrap();
         db.set_file_progress(file.id, 123).unwrap();
         db.set_job_fetching(job, 150).unwrap();
 
@@ -1082,6 +1111,7 @@ mod tests {
         assert_eq!(job_row.status, "queued");
         let file_row = db.get_job_file(job, "a.bin").unwrap().unwrap();
         assert_eq!(file_row.status, "pending");
+        assert_eq!(file_row.size, None);
         assert_eq!(file_row.bytes_done, 0);
     }
 }

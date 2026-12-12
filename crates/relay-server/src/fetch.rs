@@ -226,6 +226,10 @@ async fn fetch_one(
                     "源站临时错误：{message}；将在 {:?} 后重试",
                     backoff + jitter
                 );
+                // The retry starts from zero and may receive a different length.
+                let file_id = file.id;
+                let db = state.db.clone();
+                db_task(move || db.set_file_fetching(file_id)).await?;
                 tokio::time::sleep(backoff + jitter).await;
             }
             Err(error) => return Err(error),
@@ -258,6 +262,11 @@ async fn try_fetch(
         }
         crate::disk::ensure_space(&cfg.data_dir, length, cfg.min_free_bytes)
             .map_err(FetchError::quota)?;
+        let size = i64::try_from(length)
+            .map_err(|_| FetchError::quota("源站声明的文件大小超出可记录范围"))?;
+        let file_id = file.id;
+        let db = state.db.clone();
+        db_task(move || db.set_file_size(file_id, size)).await?;
     }
 
     let temp_path = state.storage.new_temp_path();
@@ -424,6 +433,8 @@ async fn open_source(state: &Arc<AppState>, initial: &Url) -> Result<Response, F
 fn build_client(url: &Url, address: SocketAddr) -> Result<Client, FetchError> {
     let mut builder = Client::builder()
         .user_agent(concat!("model-relay-server/", env!("CARGO_PKG_VERSION")))
+        // HTTP/2 flow control throttled large upstream downloads on the HF CDN.
+        .http1_only()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(20))
         .read_timeout(Duration::from_secs(90))

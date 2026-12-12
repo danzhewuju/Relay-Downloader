@@ -2,13 +2,14 @@
 //! store and the authenticated range endpoint.
 
 use std::collections::HashMap;
+use std::convert::Infallible;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::State;
-use axum::http::{StatusCode, Uri};
+use axum::http::{header, HeaderValue, StatusCode, Uri, Version};
 use axum::response::{IntoResponse, Response};
 use axum::Router;
 use chrono::Utc;
@@ -18,6 +19,7 @@ use reqwest::{Client, Method};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
+use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 const USER: &str = "demo";
@@ -61,25 +63,28 @@ async fn upstream_handler(State(files): State<Arc<HashMap<String, Bytes>>>, uri:
 }
 
 async fn setup() -> TestEnv {
+    setup_with_upstream(
+        Router::new()
+            .fallback(upstream_handler)
+            .with_state(Arc::new(HashMap::from([
+                (
+                    String::from("/weights/model.bin"),
+                    Bytes::from(payload(1_500_000, 7)),
+                ),
+                (String::from("/config.json"), Bytes::from(payload(4096, 11))),
+                (String::from("/empty.bin"), Bytes::new()),
+            ]))),
+    )
+    .await
+}
+
+async fn setup_with_upstream(upstream_app: Router) -> TestEnv {
     let dir = tempfile::tempdir().expect("temp dir");
     let package_dir = dir.path().join("packages");
     let mut cfg = test_config(dir.path(), vec![String::from("127.0.0.1")]);
     cfg.package_dir = Some(package_dir.clone());
     let state = relay_server::build_state(cfg).await.expect("state");
 
-    let large = payload(1_500_000, 7);
-    let config = payload(4096, 11);
-    let empty: Vec<u8> = Vec::new();
-    let mut files = HashMap::new();
-    files.insert(
-        String::from("/weights/model.bin"),
-        Bytes::from(large.clone()),
-    );
-    files.insert(String::from("/config.json"), Bytes::from(config.clone()));
-    files.insert(String::from("/empty.bin"), Bytes::from(empty.clone()));
-    let files = Arc::new(files);
-
-    let upstream_app = Router::new().fallback(upstream_handler).with_state(files);
     let upstream_listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("upstream bind");
@@ -162,7 +167,12 @@ async fn submit(
     (status, body)
 }
 
-async fn wait_ready(env: &TestEnv, token: &str, job_id: &str) -> Value {
+async fn wait_for_job(
+    env: &TestEnv,
+    token: &str,
+    job_id: &str,
+    matches_status: impl Fn(&Value) -> bool,
+) -> Value {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
         let response = env
@@ -173,16 +183,25 @@ async fn wait_ready(env: &TestEnv, token: &str, job_id: &str) -> Value {
             .await
             .expect("job status request");
         let body: Value = response.json().await.expect("job status json");
-        let state = body["status"].as_str().unwrap_or("");
-        if matches!(state, "ready" | "failed" | "partial" | "removed") {
+        if matches_status(&body) {
             return body;
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "job did not finish: {body}"
+            "job did not reach the expected status: {body}"
         );
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
+}
+
+async fn wait_ready(env: &TestEnv, token: &str, job_id: &str) -> Value {
+    wait_for_job(env, token, job_id, |body| {
+        matches!(
+            body["status"].as_str(),
+            Some("ready" | "failed" | "partial" | "removed")
+        )
+    })
+    .await
 }
 
 fn error_code(body: &Value) -> &str {
@@ -618,6 +637,78 @@ async fn idempotency_pagination_and_filters() {
         .await
         .expect_err("must fail");
     assert_eq!(error_code(&missing_user), "invalid_credentials");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn status_reports_known_lengths_before_publishing() {
+    check_fetching_lengths(true).await;
+    check_fetching_lengths(false).await;
+}
+
+async fn check_fetching_lengths(last_has_length: bool) {
+    let (release_known, known_gate) = oneshot::channel();
+    let (release_last, last_gate) = oneshot::channel();
+    let known_gate = Arc::new(Mutex::new(Some(known_gate)));
+    let last_gate = Arc::new(Mutex::new(Some(last_gate)));
+    let upstream = Router::new().fallback(move |version: Version, uri: Uri| {
+        let known_gate = known_gate.clone();
+        let last_gate = last_gate.clone();
+        async move {
+            assert_eq!(version, Version::HTTP_11);
+            let is_first = uri.path() == "/first";
+            let gate = if is_first { known_gate } else { last_gate };
+            let gate = gate.lock().unwrap().take().expect("one request per file");
+            let first = futures_util::stream::iter([Ok::<_, Infallible>(Bytes::from_static(b"a"))]);
+            let rest = futures_util::stream::once(async move {
+                gate.await.expect("release upstream body");
+                Ok(Bytes::from_static(b"bc"))
+            });
+            use futures_util::StreamExt;
+            let mut response = Body::from_stream(first.chain(rest)).into_response();
+            if is_first || last_has_length {
+                response
+                    .headers_mut()
+                    .insert(header::CONTENT_LENGTH, HeaderValue::from_static("3"));
+            }
+            response
+        }
+    });
+    let env = setup_with_upstream(upstream).await;
+    let token = login(&env, USER, PASSWORD).await.expect("login");
+    let manifest = json!({
+        "files": [
+            {"path": "a.bin", "url": format!("{}/first", env.upstream_base)},
+            {"path": "b.bin", "url": format!("{}/last", env.upstream_base)}
+        ]
+    });
+    let (status, created) = submit(&env, &token, &manifest, None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{created}");
+    let job_id = created["job_id"].as_str().expect("job id");
+
+    let job = wait_for_job(&env, &token, job_id, |body| {
+        body["files"][0]["size"].as_u64() == Some(3)
+    })
+    .await;
+    assert_eq!(job["status"], "fetching");
+    assert_eq!(job["files"][0]["status"], "fetching");
+    assert_eq!(job["files"][1]["status"], "pending");
+    assert!(job["bytes_total"].is_null(), "{job}");
+    release_known.send(()).expect("release known response");
+
+    let last_size = last_has_length.then_some(3);
+    let job = wait_for_job(&env, &token, job_id, |body| {
+        body["files"][1]["status"] == "fetching" && body["files"][1]["size"].as_u64() == last_size
+    })
+    .await;
+    assert_eq!(job["status"], "fetching");
+    assert_eq!(job["files"][0]["status"], "done");
+    assert_eq!(job["bytes_total"].as_u64(), last_has_length.then_some(6));
+    release_last.send(()).expect("release last response");
+
+    let job = wait_ready(&env, &token, job_id).await;
+    assert_eq!(job["status"], "ready", "{job}");
+    assert_eq!(job["files"][1]["size"].as_u64(), Some(3));
+    assert_eq!(job["bytes_total"].as_u64(), Some(6));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -93,3 +93,94 @@ jobs:
           [[ ${#archives[@]} -eq 10 ]] || { echo "Expected 10 archives, found ${#archives[@]}" >&2; exit 1; }
           sha256sum -- "${archives[@]}" > SHA256SUMS.txt
           gh release upload --repo "$GITHUB_REPOSITORY" --clobber -- "$RELEASE_TAG" "${archives[@]}" SHA256SUMS.txt
+
+  container:
+    name: Build and test server image
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Resolve image name and tag
+        id: image
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          tag=ci
+          if [[ "$GITHUB_EVENT_NAME" == release ]]; then
+            tag="$RELEASE_TAG"
+            if [[ ! "$tag" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$ || "$tag" == latest ]]; then
+              echo 'Release tag must be a valid Docker tag other than latest.' >&2
+              exit 1
+            fi
+          fi
+          printf 'name=%s\nref=%s:%s\n' "$image" "$image" "$tag" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-qemu-action@29109295f81e9208d7d86ff1c6c12d2833863392 # v3.6.0
+        with:
+          platforms: arm64
+      - uses: docker/setup-buildx-action@e468171a9de216ec08956ac3ada2f0791b6bd435 # v3.11.1
+
+      - name: Build local smoke-test image
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: relay-downloader:smoke
+
+      - name: Smoke-test Compose deployment
+        shell: bash
+        env:
+          RELAY_IMAGE: relay-downloader:smoke
+          RELAY_PORT: '18080'
+        run: |
+          trap 'docker compose logs; docker compose down --volumes' EXIT
+          docker compose up -d --pull never --wait --wait-timeout 90
+          curl --fail --silent --show-error http://127.0.0.1:18080/healthz
+          printf '%s\n' "$(openssl rand -hex 16)" | docker compose exec -T relay-server relay-server user add smoke --password-stdin
+          docker compose up -d --pull never --force-recreate --wait --wait-timeout 90
+          docker compose exec -T relay-server relay-server user list | grep -w smoke
+
+      - name: Log in to GHCR
+        if: github.event_name == 'release'
+        uses: docker/login-action@74a5d142397b4f367a81961eba4e8cd7edddf772 # v3.4.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Build multi-platform image and push on Release
+        id: publish-image
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          tags: ${{ steps.image.outputs.ref }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          push: ${{ github.event_name == 'release' }}
+
+      - name: Update latest for the current stable Release
+        if: github.event_name == 'release' && !github.event.release.prerelease
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          IMAGE: ${{ steps.image.outputs.name }}
+          IMAGE_DIGEST: ${{ steps.publish-image.outputs.digest }}
+        run: |
+          latest_tag=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          if [[ "$latest_tag" == "$RELEASE_TAG" ]]; then
+            docker buildx imagetools create --tag "$IMAGE:latest" "$IMAGE@$IMAGE_DIGEST"
+          fi

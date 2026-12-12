@@ -19,6 +19,14 @@ $license = Join-Path $repoRoot 'LICENSE'
 
 New-Item -ItemType Directory -Path $outputDir -Force | Out-Null
 
+if ($linux) {
+    $deployScript = Join-Path $PSScriptRoot 'deploy-linux.sh'
+    & bash -n $deployScript
+    if ($LASTEXITCODE -ne 0) { throw "Invalid Linux deployment script" }
+    & bash $deployScript --help
+    if ($LASTEXITCODE -ne 0) { throw "Linux deployment script help failed" }
+}
+
 foreach ($package in @(
     @{ Role = 'client'; Binary = "relay$suffix" },
     @{ Role = 'server'; Binary = "relay-server$suffix" }
@@ -35,7 +43,12 @@ foreach ($package in @(
         $archive = Join-Path $outputDir "$archiveName.tar.gz"
         $files = @('-C', $buildDir, $package.Binary, '-C', $repoRoot, 'LICENSE')
         if ($linux -and $package.Role -eq 'server') {
-            $files += @('deploy/model-relay.service', 'deploy/server.env.example', 'deploy/Caddyfile')
+            $files += @(
+                'deploy/model-relay.service',
+                'deploy/server.env.example',
+                'deploy/Caddyfile',
+                'scripts/deploy-linux.sh'
+            )
         }
         & tar -czf $archive @files
         if ($LASTEXITCODE -ne 0) { throw "Failed to create $archive" }

@@ -34,7 +34,46 @@
 
 **未包含**：透明 HTTP/CONNECT 代理、边下边转、P2P、GUI、特定平台仓库适配、上游单文件断点续传。`pull` 只接受单 URL 或显式 JSON 清单；平台仓库需要先解析成固定版本的清单。
 
-## 快速开始
+## Docker 部署（服务器推荐）
+
+服务器只需 Docker 和 **Docker Compose v2.24+**，不用安装 Rust，也不用克隆仓库。官方镜像支持 Linux `amd64` / `arm64`（Windows/macOS Docker Desktop 请使用 Linux 容器）。客户端仍从 [GitHub Releases](https://github.com/danzhewuju/Relay-Downloader/releases) 下载原生 `relay`。
+
+```bash
+mkdir relay-downloader && cd relay-downloader
+curl -fsSLO https://raw.githubusercontent.com/danzhewuju/Relay-Downloader/main/compose.yaml
+curl -fsSL https://raw.githubusercontent.com/danzhewuju/Relay-Downloader/main/.env.example -o .env
+# 编辑 .env，把 RELAY_ALLOWED_SOURCE_HOSTS 改成实际的下载源站域名（多个域名用逗号分隔）
+docker compose up -d --wait
+# 按提示设置初始密码（至少 8 个字符），无需把账号密码写进 .env
+docker compose exec relay-server relay-server user add demo
+```
+
+已有仓库时，直接使用 [compose.yaml](compose.yaml)，把 [.env.example](.env.example) 复制为 `.env` 即可。未配置源站允许列表时，服务可以启动，但会拒绝下载任务。
+
+| `.env` 配置 | 默认 | 用途 |
+|---|---|---|
+| `RELAY_IMAGE` | `ghcr.io/danzhewuju/relay-downloader:latest` | 可换成指定版本的完整镜像引用 |
+| `RELAY_BIND_IP` | `127.0.0.1` | 默认只对宿主机开放。可信内网直连时可改为 `0.0.0.0` |
+| `RELAY_PORT` | `8080` | 宿主机端口；容器仍监听 `8080` |
+| `RELAY_ALLOWED_SOURCE_HOSTS` | 空（全部拒绝） | 下载源站允许列表，例如 `files.example.org,*.cdn.example.org` |
+| `RELAY_PACKAGE_DIR` | 未启用 | 设为 `/data/packages`，把可浏览的文件树与缓存一同持久化 |
+
+配额、源站令牌等可直接写进 `.env`，见[服务端环境变量](#服务端环境变量)；Compose 固定 `RELAY_LISTEN` 和 `RELAY_DATA_DIR`，无需配置这两项。公网部署请保持回环绑定，由宿主机上的 Caddy 反代到 `127.0.0.1:8080`（改了宿主机端口时同步修改[反代配置](deploy/Caddyfile)）；HTTP 明文只用于可信网络。
+
+```bash
+# 查看运行情况、重置密码
+curl -fsS http://127.0.0.1:8080/healthz
+docker compose logs -f relay-server
+ docker compose exec relay-server relay-server user passwd demo
+
+# 应用 .env 配置，或拉取当前配置对应的新镜像并升级
+docker compose up -d --wait
+docker compose pull && docker compose up -d --wait
+```
+
+SQLite、缓存及 `/data/packages` 都放在 `relay-data` 命名卷中。请在同一目录管理服务，不要用 `docker compose down -v`（会删除数据卷）。想从源码测试镜像时，可运行 `docker build -t relay-downloader:local .`，再在 `.env` 里设 `RELAY_IMAGE=relay-downloader:local` 并启动 Compose。
+
+## 原生二进制部署与客户端使用
 
 ### 1. 下载或从源码构建
 
@@ -49,7 +88,17 @@ cargo build --locked --release
 
 ### 2. 部署服务器
 
-下面以 Linux + systemd 为例。从 Release 下载时，在解压后的服务端目录执行，把命令中的 `target/release/relay-server` 换成 `./relay-server`。在 macOS 或 Windows 上可直接运行 `./relay-server serve` 或 `.\relay-server.exe serve`，通过命令行参数或下文的环境变量配置，不使用 systemd。
+**Linux 部署菜单**：在解压后的 Linux 服务端包目录，用 root 执行（非 root 用户可在命令前加 `sudo`）：
+
+```bash
+bash scripts/deploy-linux.sh
+```
+
+首次选 **安装 / 更新**，按提示填写端口（默认 `8080`）、数据根目录（默认 `/root/data/relay-runtime`）和客户端账号。脚本用当前 root 用户运行服务，不新建 Linux 系统用户，也不需要修改 `fstab`；客户端账号仍由 Relay 单独管理。默认允许任意公网 HTTPS 源站，仍禁止私网源站和 HTTP 源站。服务以明文 HTTP 监听，启动前请用防火墙限制来源；公网长期使用建议 HTTPS 或 VPN。
+
+已有标准 root 部署时，直接打开菜单即可管理现有账号和服务。选择更新会沿用现有配置与数据库；**只管理服务时不用重新安装**。菜单支持查看客户端用法、账号列表/添加/改密/删除、看日志、启停、改端口；手动回收缓存前先停止服务。
+
+也可以按下面的手动步骤部署。从 Release 下载时，在解压后的服务端目录执行，把命令中的 `target/release/relay-server` 换成 `./relay-server`。在 macOS 或 Windows 上可直接运行 `./relay-server serve` 或 `.\relay-server.exe serve`，通过命令行参数或下文的环境变量配置，不使用 systemd。
 
 ```bash
 sudo useradd --system --home /var/lib/model-relay relay
@@ -300,9 +349,11 @@ sha256sum archive.bin   # 与 relay ls / 清单中的 SHA-256 对照
 | macOS | Apple Silicon（arm64）、Intel（x86_64） | `relay-client-macos-arm64.tar.gz` / `relay-server-macos-arm64.tar.gz` |
 | Windows | x86_64（x64） | `relay-client-windows-x86_64.zip` / `relay-server-windows-x86_64.zip` |
 
-所有包均含许可证；Linux 服务端包还包含 systemd、Caddy 和环境变量配置示例。附件 `SHA256SUMS.txt` 列出所有压缩包的 SHA-256。客户端不需要 Rust、WSL、Docker 或额外脚本。
+所有包均含许可证；Linux 服务端包还包含[部署菜单脚本](scripts/deploy-linux.sh)和 systemd、Caddy、环境变量配置示例。附件 `SHA256SUMS.txt` 列出所有压缩包的 SHA-256。客户端不需要 Rust、WSL、Docker 或额外脚本。
 
-**维护者发布步骤**：把包含[发布工作流](.github/workflows/release.yml)的完整代码合入默认分支，在 GitHub Releases 新建并发布 Release（包括预发布；草稿和单独推送标签不会触发）。标签需指向包含工作流及完整源码的提交。Actions 在各平台运行测试、编译并检查两个可执行文件的 `--version`；全部通过后，才将 10 个包及校验清单附到同一个 Release。发布页面可能先于附件出现，可在 Actions 查看进度。若要先试跑，可在 Actions 手动运行 **Build release**：只生成构建产物，不修改 Release。
+**维护者发布步骤**：把包含[发布工作流](.github/workflows/release.yml)的完整代码合入默认分支，然后发布 GitHub Release（草稿或只推送 Git 标签不会触发）。请使用 `vX.Y.Z` / `vX.Y.Z-rc.N` 这类兼容 Docker 的标签，并指向包含工作流及完整源码的提交。各平台测试和编译通过后，原有的 10 个压缩包和校验清单仍会附到 Release；同时构建并测试服务器镜像，将 Linux `amd64` / `arm64` 发布到 `ghcr.io/danzhewuju/relay-downloader:<Release 标签>`。只有 GitHub 标为最新的正式 Release 才更新 `latest`；预发布只有自己的版本标签。
+
+镜像从包含 Docker 配置的首个成功 Release 起可用。首次发布后，请在 GitHub Packages 中确认容器包为 **Public**，这样部署端无需登录即可拉取；若保留为 Private，部署端须先用具备 `read:packages` 权限的令牌执行 `docker login ghcr.io`。无需单独配置 CI 推送密钥，工作流使用 GitHub 自带的 `GITHUB_TOKEN`。发布页面可能先于附件或镜像出现，可在 Actions 查看进度。手动运行 **Build release** 会构建压缩包和镜像、运行 Compose 冒烟测试，但不上传 Release 附件或推送镜像。
 
 ## 目录结构
 
@@ -311,6 +362,7 @@ crates/relay-protocol/   共享类型、路径/清单校验、Range 与分段规
 crates/relay-server/     服务端（lib + bin）、SQLite、取件、GC、集成测试
 crates/relay-cli/        客户端（lib + bin）、配置、凭据、API、下载引擎、测试
 deploy/                  Caddyfile、systemd unit、环境变量示例
+scripts/deploy-linux.sh  Linux 交互式部署与运维菜单
 scripts/e2e-local.ps1    本地端到端验收
 ```
 

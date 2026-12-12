@@ -1,0 +1,2 @@
+# Linux deployment scripts must use LF even when copied from Windows.
+/scripts/deploy-linux.sh text eol=lf
