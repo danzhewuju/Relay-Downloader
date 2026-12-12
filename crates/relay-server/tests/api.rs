@@ -28,6 +28,7 @@ const OTHER_PASSWORD: &str = "another-horse-456";
 struct TestEnv {
     base: String,
     upstream_base: String,
+    package_dir: std::path::PathBuf,
     client: Client,
     relay_task: JoinHandle<()>,
     upstream_task: JoinHandle<()>,
@@ -60,7 +61,9 @@ async fn upstream_handler(State(files): State<Arc<HashMap<String, Bytes>>>, uri:
 
 async fn setup() -> TestEnv {
     let dir = tempfile::tempdir().expect("temp dir");
-    let cfg = test_config(dir.path(), vec![String::from("127.0.0.1")]);
+    let package_dir = dir.path().join("packages");
+    let mut cfg = test_config(dir.path(), vec![String::from("127.0.0.1")]);
+    cfg.package_dir = Some(package_dir.clone());
     let state = relay_server::build_state(cfg).await.expect("state");
 
     let large = payload(1_500_000, 7);
@@ -109,6 +112,7 @@ async fn setup() -> TestEnv {
     TestEnv {
         base: format!("http://{relay_addr}"),
         upstream_base: format!("http://{upstream_addr}"),
+        package_dir,
         client: Client::builder()
             .timeout(Duration::from_secs(30))
             .build()
@@ -183,6 +187,17 @@ fn error_code(body: &Value) -> &str {
     body["error"]["code"].as_str().unwrap_or("")
 }
 
+async fn wait_until(mut condition: impl FnMut() -> bool) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !condition() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "condition did not become true in time"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn full_cache_download_delete_flow() {
     let env = setup().await;
@@ -219,6 +234,25 @@ async fn full_cache_download_delete_flow() {
     let job = wait_ready(&env, &token, &job_id).await;
     assert_eq!(job["status"], "ready", "{job}");
     assert_eq!(job["bytes_total"].as_u64(), Some(1_500_000 + 4096));
+
+    // The package view exposes the same bytes under a manageable path.
+    let user_package_dir = std::fs::read_dir(&env.package_dir)
+        .expect("package root")
+        .map(|entry| entry.expect("entry").path())
+        .find(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .map(|name| name.ends_with("_demo"))
+                .unwrap_or(false)
+        })
+        .expect("package user directory");
+    let job_package_dir = user_package_dir.join(job_id.as_str());
+    let packaged_model = job_package_dir.join("weights/model.bin");
+    wait_until(|| packaged_model.exists()).await;
+    assert_eq!(
+        std::fs::read(&packaged_model).expect("packaged model"),
+        payload(1_500_000, 7)
+    );
 
     let response = env
         .client
@@ -385,6 +419,7 @@ async fn full_cache_download_delete_flow() {
         .await
         .expect("deleted file");
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    wait_until(|| !packaged_model.exists()).await;
 
     let response = env
         .client
@@ -447,6 +482,7 @@ async fn full_cache_download_delete_flow() {
             .expect("delete remaining");
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
     }
+    wait_until(|| !job_package_dir.exists()).await;
     let response = env
         .client
         .get(format!("{}/v1/jobs/{job_id}/manifest", env.base))

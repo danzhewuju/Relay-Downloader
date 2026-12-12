@@ -1,5 +1,5 @@
 [Unit]
-Description=Model Relay server (cache-first overseas model download relay)
+Description=Relay Downloader server (cache-first download relay)
 Documentation=https://github.com/your-org/model-relay
 After=network-online.target
 Wants=network-online.target

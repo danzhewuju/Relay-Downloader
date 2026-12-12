@@ -17,7 +17,7 @@ use relay_server::AppState;
 #[command(
     name = "relay-server",
     version,
-    about = "Model Relay 服务端：海外缓存 + 受鉴权的 Range 下载"
+    about = "Relay Downloader 服务端：缓存式下载中转 + 受鉴权的 Range 下载"
 )]
 struct Cli {
     #[arg(
@@ -34,6 +34,9 @@ struct Cli {
         default_value = "./relay-data"
     )]
     data_dir: PathBuf,
+    /// 可选：把已发布任务按账号/任务/原始路径落到普通目录，便于人工管理
+    #[arg(long, global = true, env = "RELAY_PACKAGE_DIR", value_name = "目录")]
+    package_dir: Option<PathBuf>,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -76,7 +79,8 @@ enum UserCommand {
 async fn main() -> Result<()> {
     init_tracing();
     let cli = Cli::parse();
-    let cfg = Config::from_env(cli.listen, cli.data_dir).map_err(|error| anyhow::anyhow!(error))?;
+    let cfg = Config::from_env(cli.listen, cli.data_dir, cli.package_dir)
+        .map_err(|error| anyhow::anyhow!(error))?;
     match cli.command.unwrap_or(Command::Serve) {
         Command::Serve => serve(cfg).await,
         Command::User { command } => user_command(&cfg, command),
@@ -93,6 +97,17 @@ async fn serve(cfg: Config) -> Result<()> {
     if cfg.allow_private_sources {
         tracing::warn!("RELAY_ALLOW_PRIVATE_SOURCES=true：允许 http:// 与私网地址，仅用于本地验收");
     }
+    if cfg.allow_http_sources {
+        tracing::warn!(
+            "RELAY_ALLOW_HTTP_SOURCES=true：允许允许列表内的明文 http 源站；内容完整性依赖清单中的 sha256"
+        );
+    }
+    if !cfg.listen.ip().is_loopback() {
+        tracing::warn!(
+            listen = %cfg.listen,
+            "relay-server 正在对外监听明文 HTTP；请只在可信网络使用，或在前面加 Caddy 等 TLS 终结"
+        );
+    }
     let state = relay_server::build_state(cfg.clone()).await?;
     let router = relay_server::app(state);
     let listener = tokio::net::TcpListener::bind(cfg.listen)
@@ -102,6 +117,7 @@ async fn serve(cfg: Config) -> Result<()> {
     tracing::info!(
         listen = %address,
         data_dir = %cfg.data_dir.display(),
+        package_dir = ?cfg.package_dir,
         allowed_hosts = ?cfg.allowed_source_hosts,
         "relay-server started"
     );
@@ -170,6 +186,16 @@ fn user_command(cfg: &Config, command: UserCommand) -> Result<()> {
             };
             db.revoke_all_sessions(user.id, Utc::now().timestamp())?;
             db.delete_user(&username)?;
+            if let Some(root) = &cfg.package_dir {
+                match relay_server::packages::PackageStore::new(root) {
+                    Ok(store) => {
+                        if let Err(error) = store.remove_user(user.id, &user.username) {
+                            eprintln!("警告：账号已删除，但包目录清理失败：{error:#}");
+                        }
+                    }
+                    Err(error) => eprintln!("警告：无法打开包目录：{error:#}"),
+                }
+            }
             println!("已删除账号 {username}（其缓存对象将在后台回收）");
             Ok(())
         }

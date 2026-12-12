@@ -1,4 +1,4 @@
-# Model Relay 部署示例（Caddy）
+# Relay Downloader 部署示例（Caddy）
 #
 # relay-server 只监听 127.0.0.1:8080，公网仅暴露 Caddy 的 443/TCP。
 # 不要给下载路由加压缩或改写：客户端校验的字节必须与落盘字节一致。

@@ -1,7 +1,7 @@
 #requires -Version 7.0
 <#
 .SYNOPSIS
-  Local end-to-end acceptance run for Model Relay (Windows / PowerShell 7).
+  Local end-to-end acceptance run for Relay Downloader (Windows / PowerShell 7).
 
 .DESCRIPTION
   Starts a local Python source server and relay-server, creates an account,
@@ -53,6 +53,7 @@ $dataDir = Join-Path $root 'data'
 $sourceDir = Join-Path $root 'source'
 $downloadDir = Join-Path $root 'download'
 $configPath = Join-Path $root 'config.toml'
+$packageDir = Join-Path $root 'packages'
 $relayPort = 18080
 $sourcePort = 18081
 $serverUrl = "http://127.0.0.1:$relayPort"
@@ -77,6 +78,15 @@ function Wait-Http([string]$Url, [int]$Seconds = 30) {
     throw "timed out waiting for $Url"
 }
 
+function Wait-Path([string]$Path, [int]$Seconds = 10) {
+    $deadline = (Get-Date).AddSeconds($Seconds)
+    while ((Get-Date) -lt $deadline) {
+        if (Test-Path -LiteralPath $Path) { return }
+        Start-Sleep -Milliseconds 100
+    }
+    throw "timed out waiting for path $Path"
+}
+
 try {
     # Source payload: 6 MB weights + small config + a file with a Chinese path.
     $weightsPath = Join-Path $sourceDir 'weights\model.bin'
@@ -84,7 +94,7 @@ try {
     for ($i = 0; $i -lt $bytes.Length; $i++) { $bytes[$i] = [byte](($i * 37 + 11) % 251) }
     [System.IO.File]::WriteAllBytes($weightsPath, $bytes)
     Set-Content -Path (Join-Path $sourceDir 'config.json') -Value '{"arch":"demo","layers":4}' -Encoding utf8
-    Set-Content -Path (Join-Path $sourceDir 'cn\readme.txt') -Value 'Model Relay 本地验收文件' -Encoding utf8
+    Set-Content -Path (Join-Path $sourceDir 'cn\readme.txt') -Value 'Relay Downloader 本地验收文件' -Encoding utf8
 
     $weightsSha = (Get-FileHash -Algorithm SHA256 $weightsPath).Hash.ToLower()
     $configSha = (Get-FileHash -Algorithm SHA256 (Join-Path $sourceDir 'config.json')).Hash.ToLower()
@@ -106,15 +116,18 @@ try {
     Write-Host "== starting relay-server on $serverUrl"
     $oldHosts = $env:RELAY_ALLOWED_SOURCE_HOSTS
     $oldPrivate = $env:RELAY_ALLOW_PRIVATE_SOURCES
+    $oldPackageDir = $env:RELAY_PACKAGE_DIR
     $env:RELAY_ALLOWED_SOURCE_HOSTS = '127.0.0.1'
     $env:RELAY_ALLOW_PRIVATE_SOURCES = '1'
     $env:RELAY_SESSION_TTL_SECONDS = '3600'
+    $env:RELAY_PACKAGE_DIR = $packageDir
     try {
         $serverProcess = Start-Process -FilePath $serverBin -ArgumentList @('--data-dir', $dataDir, '--listen', "127.0.0.1:$relayPort") -PassThru -RedirectStandardOutput (Join-Path $root 'server.log') -RedirectStandardError (Join-Path $root 'server.err')
     }
     finally {
         $env:RELAY_ALLOWED_SOURCE_HOSTS = $oldHosts
         $env:RELAY_ALLOW_PRIVATE_SOURCES = $oldPrivate
+        $env:RELAY_PACKAGE_DIR = $oldPackageDir
     }
     Wait-Http "$serverUrl/healthz"
 
@@ -156,7 +169,7 @@ chunk_mb = 1
     if ($LASTEXITCODE -ne 0) { throw "relay status failed: $statusOutput" }
     Write-Host ($statusOutput -join "`n")
 
-    Write-Host '== relay get (waits for overseas fetch, then downloads)'
+    Write-Host '== relay get (waits for server fetch, then downloads)'
     $getOutput = & $relayBin --config $configPath get $jobId -j 4 -o $downloadDir 2>&1
     $getCode = $LASTEXITCODE
     Write-Host ($getOutput -join "`n")
@@ -171,6 +184,21 @@ chunk_mb = 1
     $actualSha = (Get-FileHash -Algorithm SHA256 $downloadedWeights).Hash.ToLower()
     if ($actualSha -ne $weightsSha) { throw "weights hash mismatch: $actualSha != $weightsSha" }
     if ((Get-FileHash -Algorithm SHA256 $downloadedConfig).Hash.ToLower() -ne $configSha) { throw 'config hash mismatch' }
+
+    Write-Host '== server package directory'
+    $packageUser = Get-ChildItem -LiteralPath $packageDir -Directory | Select-Object -First 1
+    if (-not $packageUser) { throw 'server package directory has no user folder' }
+    $packageJob = Join-Path $packageUser.FullName $jobId
+    $packagedWeights = Join-Path $packageJob 'weights\model.bin'
+    $packagedConfig = Join-Path $packageJob 'config.json'
+    $packagedChinese = Join-Path $packageJob '中文 目录\说明.txt'
+    Wait-Path $packagedWeights
+    foreach ($file in @($packagedWeights, $packagedConfig, $packagedChinese)) {
+        if (-not (Test-Path -LiteralPath $file)) { throw "missing packaged file: $file" }
+    }
+    if ((Get-FileHash -Algorithm SHA256 $packagedWeights).Hash.ToLower() -ne $weightsSha) { throw 'packaged weights hash mismatch' }
+    if ((Get-FileHash -Algorithm SHA256 $packagedConfig).Hash.ToLower() -ne $configSha) { throw 'packaged config hash mismatch' }
+    Write-Host "package tree: $packageJob"
 
     Write-Host '== relay ls shows published files'
     $listing = & $relayBin --config $configPath ls 2>&1
@@ -196,13 +224,19 @@ chunk_mb = 1
     if (([regex]::Matches($filtered, 'f_\d+')).Count -ne 1) { throw "filter returned unexpected rows: $filtered" }
 
     Write-Host '== relay rm --yes (remote record only, local copy stays)'
-    $rmOutput = & $relayBin --config $configPath rm $fileIds[0] --yes 2>&1
+    $modelFileId = ([regex]::Match($listingText, '(f_\d+)\s+j_\d+\s+weights/model\.bin')).Groups[1].Value
+    if (-not $modelFileId) { throw 'could not find the weights file id' }
+    $rmOutput = & $relayBin --config $configPath rm $modelFileId --yes 2>&1
     if ($LASTEXITCODE -ne 0) { throw "relay rm failed: $rmOutput" }
     Write-Host ($rmOutput -join "`n")
+    $deadline = (Get-Date).AddSeconds(10)
+    while ((Test-Path -LiteralPath $packagedWeights) -and ((Get-Date) -lt $deadline)) { Start-Sleep -Milliseconds 100 }
+    if (Test-Path -LiteralPath $packagedWeights) { throw 'package file was not removed after relay rm' }
     if (-not (Test-Path -LiteralPath $downloadedWeights)) { throw 'local copy was removed by relay rm' }
+    if (-not (Test-Path -LiteralPath $packageJob)) { throw 'partial job package directory should remain while other files exist' }
 
     $afterRm = (& $relayBin --config $configPath ls 2>&1) -join "`n"
-    if ($afterRm -match [regex]::Escape($fileIds[0])) { throw 'deleted file still listed' }
+    if ($afterRm -match [regex]::Escape($modelFileId)) { throw 'deleted file still listed' }
 
     Write-Host '== relay logout'
     $logoutOutput = & $relayBin --config $configPath logout 2>&1

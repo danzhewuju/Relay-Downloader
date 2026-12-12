@@ -7,7 +7,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.75"
 license = "MIT"
-description = "Model Relay: cache-first overseas model download relay (server + native CLI)"
+description = "Relay Downloader: cache-first download relay (server + native CLI)"
 
 [workspace.dependencies]
 relay-protocol = { path = "crates/relay-protocol" }

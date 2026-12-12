@@ -1,4 +1,4 @@
-//! Model Relay native client library.
+//! Relay Downloader native client library.
 
 pub mod api;
 pub mod commands;

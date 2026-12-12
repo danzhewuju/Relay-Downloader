@@ -383,7 +383,7 @@ async fn submit_with_retry(
 fn job_state_label(state: JobState) -> &'static str {
     match state {
         JobState::Queued => "排队中",
-        JobState::Fetching => "海外取件中",
+        JobState::Fetching => "服务端取件中",
         JobState::Verifying => "校验缓存中",
         JobState::Ready => "可下载",
         JobState::Failed => "失败",
@@ -412,7 +412,7 @@ async fn wait_job_ready(api: &ApiClient, job_id: &str) -> Result<JobStatusRespon
                     println!();
                 }
                 bail!(
-                    "海外取件失败：{}",
+                    "服务端取件失败：{}",
                     status
                         .error
                         .unwrap_or_else(|| String::from("服务器未提供原因"))
@@ -470,7 +470,7 @@ async fn pull(globals: &Globals, source: &str, is_manifest: bool, wait: bool) ->
     if wait {
         let status = wait_job_ready(&session.api, &created.job_id).await?;
         println!(
-            "海外取件完成：{} 个文件，{}",
+            "服务端取件完成：{} 个文件，{}",
             status.files.len(),
             format_size(status.bytes_total.unwrap_or(status.bytes_done))
         );
@@ -936,7 +936,7 @@ async fn menu_loop(mut session: Session) -> Result<i32> {
     loop {
         println!();
         println!(
-            "Model Relay — {}（{}）",
+            "Relay Downloader — {}（{}）",
             session.api.server(),
             session.config.username
         );
@@ -1007,10 +1007,10 @@ async fn menu_new_download(session: &Session) -> Result<()> {
     println!("清单包含 {} 个文件。", manifest.files.len());
     let created = submit_with_retry(&session.api, &manifest, &random_key()).await?;
     println!("任务已提交：{}", created.job_id);
-    if ui::confirm("现在等待海外取件完成？", true)? {
+    if ui::confirm("现在等待服务端取件完成？", true)? {
         let status = wait_job_ready(&session.api, &created.job_id).await?;
         println!(
-            "海外取件完成：{} 个文件，{}",
+            "服务端取件完成：{} 个文件，{}",
             status.files.len(),
             format_size(status.bytes_total.unwrap_or(status.bytes_done))
         );

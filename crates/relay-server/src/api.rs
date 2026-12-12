@@ -254,7 +254,10 @@ async fn create_job(
         let url = url::Url::parse(&file.url).map_err(|error| {
             ApiError::bad_request(error_codes::INVALID_MANIFEST, format!("{error}"))
         })?;
-        if url.scheme() == "http" && !state.cfg.allow_private_sources {
+        if url.scheme() == "http"
+            && !state.cfg.allow_private_sources
+            && !state.cfg.allow_http_sources
+        {
             return Err(ApiError::bad_request(
                 error_codes::SOURCE_NOT_ALLOWED,
                 "源站必须使用 https",
@@ -409,13 +412,13 @@ async fn job_manifest(
             ));
         }
         "failed" => {
-            let message = job.error.unwrap_or_else(|| String::from("海外取件失败"));
+            let message = job.error.unwrap_or_else(|| String::from("服务端取件失败"));
             return Err(ApiError::conflict(error_codes::JOB_FAILED, message));
         }
         _ => {
             return Err(ApiError::conflict(
                 error_codes::JOB_NOT_READY,
-                "海外取件尚未完成，请稍后重试",
+                "服务端取件尚未完成，请稍后重试",
             ));
         }
     }
@@ -514,9 +517,33 @@ async fn delete_file(
     };
     let db = state.db.clone();
     let user_id = user.user_id;
+    let access = db_call(move || db.get_file_access(user_id, file_id))
+        .await
+        .ok()
+        .flatten();
+    let db = state.db.clone();
     let outcome = db_call(move || db.delete_file(user_id, file_id, now())).await?;
     match outcome {
-        DeleteOutcome::Deleted { .. } => {
+        DeleteOutcome::Deleted { remaining, .. } => {
+            if let Some(access) = access {
+                if access.file.deleted_at.is_none() {
+                    let cleanup_state = state.clone();
+                    let username = access.username.clone();
+                    let path = access.file.path.clone();
+                    let job_id = access.file.job_id;
+                    tokio::spawn(async move {
+                        crate::packages::remove_file_link(
+                            &cleanup_state,
+                            user_id,
+                            &username,
+                            job_id,
+                            &path,
+                            remaining == 0,
+                        )
+                        .await;
+                    });
+                }
+            }
             let state = state.clone();
             tokio::spawn(async move {
                 crate::gc::collect_garbage(&state).await;

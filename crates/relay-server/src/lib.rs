@@ -1,4 +1,4 @@
-//! Model Relay server: authenticated cache-first download relay.
+//! Relay Downloader server: authenticated cache-first download relay.
 //!
 //! The public API is intentionally small: login/session, job submission and
 //! progress, immutable manifests, and a byte-range file endpoint. Upstream
@@ -12,6 +12,7 @@ pub mod disk;
 pub mod error;
 pub mod fetch;
 pub mod gc;
+pub mod packages;
 pub mod storage;
 
 use std::collections::{HashMap, HashSet};
@@ -37,6 +38,7 @@ pub struct AppState {
     pub in_flight: Mutex<HashSet<i64>>,
     pub fetch_semaphore: Arc<Semaphore>,
     pub download_semaphore: Arc<Semaphore>,
+    pub packages: Option<packages::PackageStore>,
     pub login_limiter: LoginLimiter,
     pub started_at: Instant,
 }
@@ -124,10 +126,15 @@ pub async fn build_state(cfg: Config) -> anyhow::Result<Arc<AppState>> {
     }
 
     let db = Database::open(cfg.db_path())?;
+    let packages = match cfg.package_dir.clone() {
+        Some(root) => Some(packages::PackageStore::new(&root)?),
+        None => None,
+    };
     let (queue, receiver) = mpsc::channel(256);
     let state = Arc::new(AppState {
         fetch_semaphore: Arc::new(Semaphore::new(cfg.max_jobs_in_flight)),
         download_semaphore: Arc::new(Semaphore::new(cfg.max_active_downloads)),
+        packages,
         cfg,
         db,
         storage,
@@ -145,6 +152,15 @@ pub async fn build_state(cfg: Config) -> anyhow::Result<Arc<AppState>> {
 
     tokio::spawn(fetch::scheduler(state.clone(), receiver));
     tokio::spawn(gc::gc_loop(state.clone()));
+    if state.packages.is_some() {
+        let sync_state = state.clone();
+        tokio::spawn(async move {
+            match packages::sync_all(&sync_state).await {
+                Ok(count) => tracing::info!(count, "package view synced"),
+                Err(error) => tracing::warn!("package view sync failed: {error:#}"),
+            }
+        });
+    }
     for job_id in &recovered {
         tracing::info!(job = job_id, "requeued unfinished job after restart");
         state.enqueue(*job_id);

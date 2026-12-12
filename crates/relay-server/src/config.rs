@@ -15,6 +15,9 @@ pub struct Config {
     /// Development/acceptance escape hatch: allow `http://` and private source
     /// addresses. Never enable this on a public deployment.
     pub allow_private_sources: bool,
+    /// Allow plain `http://` upstream sources on allow-listed public hosts.
+    /// Integrity still depends on the optional manifest SHA-256.
+    pub allow_http_sources: bool,
     pub max_job_bytes: u64,
     pub max_cache_bytes: u64,
     pub max_jobs_in_flight: usize,
@@ -22,15 +25,23 @@ pub struct Config {
     pub max_active_downloads: usize,
     pub session_ttl_seconds: i64,
     pub min_free_bytes: u64,
+    /// Optional human-manageable package tree. When set, each published job is
+    /// additionally materialised under this root.
+    pub package_dir: Option<PathBuf>,
     /// Per-host upstream tokens (`host=token`), attached only to same-origin
     /// requests and never forwarded across redirects.
     pub source_tokens: Vec<(String, String)>,
 }
 
 impl Config {
-    pub fn from_env(listen: SocketAddr, data_dir: PathBuf) -> Result<Self, String> {
+    pub fn from_env(
+        listen: SocketAddr,
+        data_dir: PathBuf,
+        package_dir: Option<PathBuf>,
+    ) -> Result<Self, String> {
         let allowed_source_hosts = env_list("RELAY_ALLOWED_SOURCE_HOSTS");
         let allow_private_sources = env_bool("RELAY_ALLOW_PRIVATE_SOURCES", false)?;
+        let allow_http_sources = env_bool("RELAY_ALLOW_HTTP_SOURCES", false)?;
         let max_job_bytes = env_u64("RELAY_MAX_JOB_BYTES", 200 * 1024 * 1024 * 1024)?;
         let max_cache_bytes = env_u64("RELAY_MAX_CACHE_BYTES", 1024 * 1024 * 1024 * 1024)?;
         let max_jobs_in_flight = env_usize("RELAY_MAX_JOBS_IN_FLIGHT", 2)?;
@@ -52,6 +63,7 @@ impl Config {
             data_dir,
             allowed_source_hosts,
             allow_private_sources,
+            allow_http_sources,
             max_job_bytes,
             max_cache_bytes,
             max_jobs_in_flight,
@@ -59,6 +71,7 @@ impl Config {
             max_active_downloads,
             session_ttl_seconds,
             min_free_bytes,
+            package_dir,
             source_tokens,
         })
     }
@@ -168,6 +181,7 @@ pub fn test_config(data_dir: &Path, allowed_hosts: Vec<String>) -> Config {
         data_dir: data_dir.to_path_buf(),
         allowed_source_hosts: allowed_hosts,
         allow_private_sources: true,
+        allow_http_sources: false,
         max_job_bytes: 64 * 1024 * 1024,
         max_cache_bytes: 256 * 1024 * 1024,
         max_jobs_in_flight: 2,
@@ -175,6 +189,7 @@ pub fn test_config(data_dir: &Path, allowed_hosts: Vec<String>) -> Config {
         max_active_downloads: 64,
         session_ttl_seconds: 3600,
         min_free_bytes: 0,
+        package_dir: None,
         source_tokens: Vec::new(),
     }
 }

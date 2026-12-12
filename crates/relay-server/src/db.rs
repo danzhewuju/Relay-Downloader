@@ -98,6 +98,7 @@ pub struct FileAccess {
     pub blob_sha256: Option<String>,
     pub blob_size: Option<i64>,
     pub blob_rel_path: Option<String>,
+    pub username: String,
 }
 
 #[derive(Debug, Clone)]
@@ -234,15 +235,19 @@ impl Database {
             "SELECT id, username, password_hash, created_at, password_changed_at
              FROM users WHERE username = ?1",
             params![username],
-            |row| {
-                Ok(UserRow {
-                    id: row.get(0)?,
-                    username: row.get(1)?,
-                    password_hash: row.get(2)?,
-                    created_at: row.get(3)?,
-                    password_changed_at: row.get(4)?,
-                })
-            },
+            map_user,
+        )
+        .optional()
+        .map_err(DbError::from)
+    }
+
+    pub fn get_user_by_id(&self, user_id: i64) -> DbResult<Option<UserRow>> {
+        let conn = self.conn()?;
+        conn.query_row(
+            "SELECT id, username, password_hash, created_at, password_changed_at
+             FROM users WHERE id = ?1",
+            params![user_id],
+            map_user,
         )
         .optional()
         .map_err(DbError::from)
@@ -268,15 +273,16 @@ impl Database {
             "SELECT id, username, password_hash, created_at, password_changed_at
              FROM users ORDER BY id",
         )?;
-        let rows = stmt.query_map([], |row| {
-            Ok(UserRow {
-                id: row.get(0)?,
-                username: row.get(1)?,
-                password_hash: row.get(2)?,
-                created_at: row.get(3)?,
-                password_changed_at: row.get(4)?,
-            })
-        })?;
+        let rows = stmt.query_map([], map_user)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
+    }
+
+    /// Ready jobs, used to rebuild the optional package view on startup.
+    pub fn list_ready_jobs(&self) -> DbResult<Vec<(i64, i64)>> {
+        let conn = self.conn()?;
+        let mut stmt =
+            conn.prepare("SELECT id, user_id FROM jobs WHERE status = 'ready' ORDER BY id")?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
         rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
     }
 
@@ -784,9 +790,10 @@ impl Database {
     pub fn get_file_access(&self, user_id: i64, file_id: i64) -> DbResult<Option<FileAccess>> {
         let conn = self.conn()?;
         let sql = format!(
-            "SELECT {JOB_FILE_COLUMNS}, j.status, j.manifest_id, b.sha256, b.size, b.rel_path
+            "SELECT {JOB_FILE_COLUMNS}, j.status, j.manifest_id, b.sha256, b.size, b.rel_path, u.username
              FROM job_files jf
              JOIN jobs j ON j.id = jf.job_id
+             JOIN users u ON u.id = j.user_id
              LEFT JOIN blobs b ON b.id = jf.blob_id
              WHERE jf.id = ?1 AND j.user_id = ?2"
         );
@@ -798,6 +805,7 @@ impl Database {
                 blob_sha256: row.get(15)?,
                 blob_size: row.get(16)?,
                 blob_rel_path: row.get(17)?,
+                username: row.get(18)?,
             })
         })
         .optional()
@@ -848,6 +856,16 @@ impl Database {
             remaining: remaining.max(0) as u64,
         })
     }
+}
+
+fn map_user(row: &Row<'_>) -> rusqlite::Result<UserRow> {
+    Ok(UserRow {
+        id: row.get(0)?,
+        username: row.get(1)?,
+        password_hash: row.get(2)?,
+        created_at: row.get(3)?,
+        password_changed_at: row.get(4)?,
+    })
 }
 
 fn map_job(row: &Row<'_>) -> rusqlite::Result<JobRow> {

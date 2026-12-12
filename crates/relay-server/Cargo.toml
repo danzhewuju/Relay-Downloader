@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Model Relay server: authenticated cache, fetch queue and byte-range file API"
+description = "Relay Downloader server: authenticated cache, fetch queue and byte-range file API"
 
 [[bin]]
 name = "relay-server"

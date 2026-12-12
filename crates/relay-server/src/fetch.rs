@@ -189,6 +189,14 @@ async fn fetch_job(state: &Arc<AppState>, job_id: i64) -> Result<(), FetchError>
     let now = Utc::now().timestamp();
     let db = state.db.clone();
     db_task(move || db.publish_job(job_id, &published_manifest, total, now)).await?;
+    if state.packages.is_some() {
+        match crate::packages::materialize_job(state, job_id).await {
+            Ok(count) => tracing::info!(job = job_id, files = count, "package view materialized"),
+            Err(error) => {
+                tracing::warn!(job = job_id, "package view materialize failed: {error:#}")
+            }
+        }
+    }
     Ok(())
 }
 
@@ -435,7 +443,7 @@ fn build_client(url: &Url, address: SocketAddr) -> Result<Client, FetchError> {
 async fn resolve_and_check(cfg: &Config, url: &Url) -> Result<Vec<SocketAddr>, FetchError> {
     match url.scheme() {
         "https" => {}
-        "http" if cfg.allow_private_sources => {}
+        "http" if cfg.allow_private_sources || cfg.allow_http_sources => {}
         _ => return Err(FetchError::permanent("源站必须使用 https")),
     }
     let host = url

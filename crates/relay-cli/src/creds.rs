@@ -266,7 +266,7 @@ mod platform {
     pub fn set(_service: &str, account: &str, token: &str) -> io::Result<()> {
         let mut child = Command::new("secret-tool")
             .arg("store")
-            .arg("--label=Model Relay")
+            .arg("--label=Relay Downloader")
             .args(attributes(SERVICE_ARG, account))
             .stdin(Stdio::piped())
             .stdout(Stdio::null())

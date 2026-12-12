@@ -1,4 +1,4 @@
-//! `relay` — native Model Relay client.
+//! `relay` — native Relay Downloader client.
 
 use std::path::PathBuf;
 
@@ -9,7 +9,7 @@ use relay_cli::commands::{self, Action, Globals};
 #[command(
     name = "relay",
     version,
-    about = "Model Relay 原生客户端：海外缓存模型的分段续传下载",
+    about = "Relay Downloader 原生客户端：缓存式下载中转的分段续传下载",
     long_about = "不指定子命令时进入交互菜单；首次运行会引导配置服务器、账号和下载目录。"
 )]
 struct Cli {
@@ -39,7 +39,7 @@ enum Command {
         /// 把 source 当作 JSON 清单文件
         #[arg(long)]
         manifest: bool,
-        /// 提交后等待海外取件完成
+        /// 提交后等待服务端取件完成
         #[arg(long)]
         wait: bool,
     },
@@ -79,7 +79,7 @@ enum Command {
         #[arg(long)]
         yes: bool,
     },
-    /// 查看海外取件进度与文件状态
+    /// 查看服务端取件进度与文件状态
     Status {
         /// 任务 ID（j_…）
         id: String,

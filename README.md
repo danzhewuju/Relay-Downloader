@@ -2,6 +2,8 @@
 
 缓存式**下载文件中转**工具：中转服务器先从上游文件源站把文件完整取回并校验，客户端再通过多个 HTTP Range 请求把缓存拉回本地。适用于任何需要“先中转缓存、再分发下载”的文件场景，不是通用代理，也不是边下边转。
 
+服务端与客户端之间可以使用 **HTTPS**，也可以为了部署方便直接使用 **HTTP 端口**（明文，适合内网/可信网络；公网建议加 TLS）。
+
 本仓库是一个 Rust workspace，三个 crate：
 
 | crate | 产物 | 职责 |
@@ -11,10 +13,11 @@
 | `relay-cli` | `relay` | 首次引导、交互菜单、短命令、多连接分段下载、断点续传、整文件校验 |
 
 ```
-本地客户端 relay ──HTTPS/443──► Caddy ──► relay-server 127.0.0.1:8080 ──HTTPS──► 上游文件源站
-                                        │
-                                        ├─ SQLite（账号/会话/任务/文件/对象引用）
-                                        └─ blobs/（按 SHA-256 去重的缓存对象）
+本地客户端 relay ──HTTPS/443 或 HTTP/端口──► Caddy（可选）──► relay-server ──HTTPS──► 上游文件源站
+                                                           │
+                                                           ├─ SQLite（账号/会话/任务/文件/对象引用）
+                                                           ├─ blobs/（按 SHA-256 去重的缓存对象）
+                                                           └─ packages/（可选：按账号/任务/原始路径的可管理副本）
 ```
 
 ## 已实现与边界
@@ -33,7 +36,7 @@
 
 ## 快速开始
 
-要求：Rust 1.75+；服务器 Linux（systemd + Caddy）；客户端 Windows/macOS/Linux。
+要求：Rust 1.75+；服务器 Linux（systemd；Caddy 可选）；客户端 Windows/macOS/Linux。
 
 ### 1. 构建
 
@@ -48,6 +51,7 @@ cargo build --release
 sudo useradd --system --home /var/lib/model-relay relay
 sudo install -d -o relay -g relay /var/lib/model-relay
 sudo install -d -o relay -g relay /var/lib/model-relay/data
+sudo install -d -o relay -g relay /var/lib/model-relay/packages
 sudo install -m755 target/release/relay-server /usr/local/bin/relay-server
 
 # 交互创建账号（不开放自助注册）
@@ -58,12 +62,32 @@ sudo install -m640 -o root -g root deploy/server.env.example /etc/model-relay/se
 sudo editor /etc/model-relay/server.env   # 至少填写 RELAY_ALLOWED_SOURCE_HOSTS
 sudo install -m644 deploy/model-relay.service /etc/systemd/system/
 sudo systemctl daemon-reload && sudo systemctl enable --now model-relay
+```
 
+**方式 A：直接 HTTP（更简单，明文）**
+
+在 `/etc/model-relay/server.env` 中设置：
+
+```bash
+RELAY_LISTEN=0.0.0.0:8080
+RELAY_PACKAGE_DIR=/var/lib/model-relay/packages
+# 其余见 deploy/server.env.example
+```
+
+重启服务、在防火墙放行对应端口，客户端配置 `server = "http://<服务器IP>:8080"` 即可，不需要 Caddy。明文模式会传输会话令牌和文件内容，只建议在可信网络使用。
+
+**方式 B：Caddy + HTTPS（推荐公网）**
+
+保持 `RELAY_LISTEN=127.0.0.1:8080`，然后：
+
+```bash
 sudo install -m644 deploy/Caddyfile /etc/caddy/Caddyfile  # 改域名
 sudo systemctl reload caddy
 ```
 
-服务器只应把 **443/TCP** 暴露到公网；`relay-server` 默认监听 `127.0.0.1:8080`，由 Caddy 终止 TLS。Caddyfile 已排除 `/v1/files/*` 的压缩，下载字节不会被改写。
+只把 **443/TCP** 暴露到公网。Caddyfile 已排除 `/v1/files/*` 的压缩，下载字节不会被改写。
+
+`RELAY_PACKAGE_DIR` 可选：设置后服务端会把发布完成的文件按 `<账号>/<任务>/<原始相对路径>` 落到普通目录，方便管理；不设置则只保留内部的 `blobs/` 缓存。详见下文“包目录”。
 
 管理命令：
 
@@ -77,7 +101,7 @@ relay-server gc                         # 立即回收无引用缓存对象
 
 ### 3. 客户端
 
-直接运行 `relay` 进入首次引导：服务器 HTTPS 地址 → 用户名 → 隐藏输入密码 → 默认下载目录；并发与分段使用默认值（16 路、4 MB）。之后再次运行 `relay` 就是菜单：新建下载 / 浏览远端文件 / 查看任务 / 设置 / 退出。
+直接运行 `relay` 进入首次引导：服务器地址（`https://…` 或 `http://IP:端口`）→ 用户名 → 隐藏输入密码 → 默认下载目录；并发与分段使用默认值（16 路、4 MB）。之后再次运行 `relay` 就是菜单：新建下载 / 浏览远端文件 / 查看任务 / 设置 / 退出。
 
 偏好命令行时：
 
@@ -92,6 +116,8 @@ relay rm f_42 f_43             # 默认询问，默认否
 relay config
 relay logout
 ```
+
+使用 HTTP 部署时，把服务器地址写成 `http://<IP>:8080` 即可；首次连接会提示明文传输风险。
 
 多文件清单（每个文件必须有 `path` 与 `url`，可附 `sha256`；版本化仓库请用固定版本链接）：
 
@@ -138,7 +164,7 @@ relay pull --manifest download-source.json --wait   # 等待服务端取件完�
 | Linux | `$XDG_CONFIG_HOME/model-relay/config.toml`，否则 `~/.config/model-relay/config.toml` | Secret Service（`secret-tool`）；不可用时仅进程内存 |
 
 ```toml
-server = "https://relay.example.org"
+server = "https://relay.example.org"   # 也可以写 http://IP:8080
 username = "demo"
 download_dir = 'D:\Downloads'
 jobs = 16
@@ -155,6 +181,7 @@ chunk_mb = 4
 | `RELAY_DATA_DIR` | `./relay-data` | SQLite 与 `blobs/`、`tmp/` 根目录 |
 | `RELAY_ALLOWED_SOURCE_HOSTS` | 空（全部拒绝） | 逗号分隔；支持 `*`、`*.example.com` |
 | `RELAY_ALLOW_PRIVATE_SOURCES` | `false` | **仅本地验收**：允许 http 与私网地址 |
+| `RELAY_ALLOW_HTTP_SOURCES` | `false` | 允许允许列表内的明文 http 源站；完整性依赖清单 `sha256` |
 | `RELAY_MAX_JOB_BYTES` | 200 GiB | 单任务字节上限 |
 | `RELAY_MAX_CACHE_BYTES` | 1 TiB | 缓存对象总大小上限 |
 | `RELAY_MAX_JOBS_IN_FLIGHT` | `2` | 同时取件的任务数 |
@@ -162,7 +189,25 @@ chunk_mb = 4
 | `RELAY_MAX_ACTIVE_DOWNLOADS` | `64` | 同时流式读取文件的响应数上限 |
 | `RELAY_SESSION_TTL_SECONDS` | 30 天 | 会话有效期 |
 | `RELAY_MIN_FREE_BYTES` | 1 GiB | 取件时保留的磁盘余量 |
+| `RELAY_PACKAGE_DIR` | 空（关闭） | 可选的包目录：按账号/任务/原始路径存放已发布文件 |
 | `RELAY_SOURCE_TOKENS` | 空 | `host=token,...`，只随同源请求发送，不跨重定向转发 |
+
+### 包目录（可选，服务端）
+
+设置 `RELAY_PACKAGE_DIR`（或启动参数 `--package-dir`）后，任务发布为 `ready` 时会在普通目录里再呈现一份可管理的文件树：
+
+```
+<RELAY_PACKAGE_DIR>/<用户ID>_<用户名>/j_<任务ID>/<清单中的相对路径>
+# 例如 /var/lib/model-relay/packages/1_demo/j_17/data/archive-00001.bin
+```
+
+- 包目录与内部 `blobs/` 位于同一文件系统时使用**硬链接**，不会重复占用空间；跨文件系统时自动退化为复制（会额外占用空间，日志会提示）。
+- 硬链接与缓存共享同一份字节，**不要直接编辑包目录里的文件**（修改会影响缓存校验）；读取、备份、移动（同文件系统内）没问题。
+- 删除远端文件记录时同步移除包目录中的对应文件；任务内文件全部删除后清理该任务目录；管理员删除账号时清理该账号目录。
+- 服务启动时会为已有的 `ready` 任务补齐包目录；关闭该配置不会删除已经生成的包目录，但之后不再新增或更新。
+- 若把包目录放到 `/var/lib/model-relay` 之外，需要同步把该路径加入 systemd 单元的 `ReadWritePaths`。
+- 包目录按账号和任务隔离；相对路径经过清单安全校验，用户名只用于目录展示且带用户 ID 前缀，不能借此逃逸根目录。
+- 客户端本地下载目录仍由 `download_dir` / `-o` 控制，与服务端包目录互不影响。
 
 ## API 摘要
 
@@ -195,13 +240,14 @@ chunk_mb = 4
 
 ## 安全设计
 
+- 传输：`relay-server` 本身同时支持 HTTP 与 HTTPS（HTTPS 可由 Caddy 等在前面终结）。HTTP 模式会明文传输会话令牌与文件内容，客户端首次连接会给出警告，只应在可信网络使用；公网建议保持 HTTPS。
 - 密码 Argon2id + 每账号独立随机盐；登录失败按来源+账号滑动窗口限速；未知账号也执行一次真实哈希，避免账号枚举时序差异。
 - 会话令牌 256 位随机、库中只存 SHA-256 摘要、可过期/可撤销；改密撤销全部会话。日志不记录登录体、密码、令牌。
-- 源站策略：默认拒绝所有源；HTTPS 域名必须在允许列表；DNS 解析结果必须为公网地址并绑定到实际连接；每次重定向重新校验；禁止回环、私网、链路本地、云元数据、NAT64/6to4 等地址。日志中的源站 URL 去掉查询串（签名参数）。
-- 路径：只接受规范化相对路径，拒绝 `..`、绝对路径、盘符、Windows 保留名、非法字符、大小写折叠重名与文件/目录冲突；客户端写入前再校验并检查符号链接/目录联接逃逸；服务端缓存使用内部对象名，不用用户文件名作磁盘路径。
+- 源站策略：默认拒绝所有源；默认只接受 HTTPS，`RELAY_ALLOW_HTTP_SOURCES=true` 可放行允许列表内的明文 http（完整性依赖清单中的 `sha256`）；允许列表、DNS 公网地址绑定、逐跳重定向校验、禁止回环/私网/链路本地/云元数据/NAT64/6to4 地址等规则不变。日志中的源站 URL 去掉查询串（签名参数）。
+- 路径：只接受规范化相对路径，拒绝 `..`、绝对路径、盘符、Windows 保留名、非法字符、大小写折叠重名与文件/目录冲突；客户端写入前再校验并检查符号链接/目录联接逃逸；内部缓存使用对象名，可选包目录在再次校验相对路径并确认根目录包含关系后，才按原始路径创建硬链接或副本。
 - 配额：任务/文件数/缓存总量/取件并发/磁盘余量；超限拒绝新任务或中止取件并给出原因。
 
-> `RELAY_ALLOW_PRIVATE_SOURCES=1` 与 `http://127.0.0.1` 仅用于本地验收，生产环境不要启用。
+> `RELAY_ALLOW_PRIVATE_SOURCES=1` 与 `http://127.0.0.1` 仅用于本地验收，生产环境不要启用；`RELAY_ALLOW_HTTP_SOURCES` 只建议在可信网络或已确认源站可信时开启。
 
 ## 测试与验收
 
@@ -215,7 +261,7 @@ Windows 本地端到端（需要 Python 与 PowerShell 7，使用临时目录和
 pwsh -File scripts/e2e-local.ps1
 ```
 
-脚本覆盖：创建账号 → API 登录并写入系统凭据 → `ls` 空列表 → `pull --manifest`（含中文路径）→ `status` → `get` 并校验三份文件 SHA-256 → `ls` → `rm --yes`（本地副本保留）→ `logout` → 匿名访问被拒。
+脚本覆盖：创建账号 → API 登录并写入系统凭据 → `ls` 空列表 → `pull --manifest`（含中文路径）→ `status` → `get` 并校验三份文件 SHA-256 → 校验服务端包目录 → 单文件 `get` → `ls` 过滤 → `rm --yes`（包目录同步移除、本地副本保留）→ `logout` → 匿名访问被拒。
 
 **用 aria2 做独立兼容性检查**：
 
@@ -235,6 +281,7 @@ sha256sum archive.bin   # 与 relay ls / 清单中的 SHA-256 对照
 - 管理员命令与 `serve` 共用一个二进制（`relay-server user add` 等），未另做独立管理工具。
 - macOS 使用系统 `security` 命令访问钥匙串，Linux 使用 `secret-tool`；两者都是平台自带工具，找不到时退化为仅进程内存会话。
 - 源站令牌通过 `RELAY_SOURCE_TOKENS` 配置，仅同源发送；没有面向多租户的源站令牌管理界面。
+- 包目录是普通文件树，硬链接与内部缓存共享字节；同一文件系统下不额外占用空间，跨文件系统回退为复制。若包目录中的文件被直接修改，会影响缓存校验，管理时应只读或移动，不要编辑。
 - 客户端下载中若会话过期，会报错并保留断点；重新 `relay login` 后重跑同一条 `get` 即续传，不会在下载线程里弹密码。
 - 多文件清单按文件顺序下载；`jobs` 是同一时刻的活动 Range 请求上限，因此总并发不会超过设定值，但不会同时推进多个文件。
 - 目标卷上的大小写折叠冲突会被拒绝并指出条目；Unicode NFC/NFD 归一化冲突首版只做大小写检查，极少数非 NFC 文件名可能在 macOS 上冲突，发布前建议统一文件名。

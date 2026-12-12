@@ -1,4 +1,4 @@
-//! Shared wire types and validation rules for Model Relay.
+//! Shared wire types and validation rules for Relay Downloader.
 //!
 //! This crate intentionally contains no HTTP server or filesystem code: the
 //! server and the native CLI must agree byte-for-byte on manifest validation,

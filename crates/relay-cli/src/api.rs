@@ -119,9 +119,14 @@ impl ApiClient {
                 .unwrap_or(false);
         match base.scheme() {
             "https" => {}
-            "http" if loopback => {}
-            "http" => bail!("服务器地址必须使用 https（只有本机回环地址允许 http 测试）"),
-            other => bail!("不支持的服务器协议 {other}，请使用 https"),
+            "http" => {
+                if !loopback {
+                    eprintln!(
+                        "警告：正在使用明文 HTTP 连接 {trimmed}。会话令牌和下载内容不会被加密，仅建议在可信网络或内网中使用；公网部署建议使用 Caddy 等提供 HTTPS。"
+                    );
+                }
+            }
+            other => bail!("不支持的服务器协议 {other}，请使用 http 或 https"),
         }
         let client = Client::builder()
             .http1_only()
@@ -289,10 +294,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rejects_plain_http_to_remote_hosts() {
-        let error = ApiClient::new("http://relay.example.org", None, 4).unwrap_err();
-        assert!(format!("{error}").contains("https"));
-        assert!(ApiClient::new("http://127.0.0.1:8080", None, 4).is_ok());
+    fn accepts_http_and_https_endpoints() {
+        assert!(ApiClient::new("http://relay.example.org:8080", None, 4).is_ok());
         assert!(ApiClient::new("https://relay.example.org", None, 4).is_ok());
+        assert!(ApiClient::new("ftp://relay.example.org", None, 4).is_err());
     }
 }
