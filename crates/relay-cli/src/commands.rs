@@ -146,7 +146,7 @@ async fn login_flow(
     if config.username.trim().is_empty() {
         config.username = ui::read_line("用户名", None)?;
     }
-    let password = ui::read_password("密码")?;
+    let password = ui::read_password(&format!("密码（账号：{}）", config.username))?;
     let response = api
         .login(&config.username, &password)
         .await

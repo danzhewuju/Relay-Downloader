@@ -122,7 +122,7 @@ impl ApiClient {
             "http" => {
                 if !loopback {
                     eprintln!(
-                        "警告：正在使用明文 HTTP 连接 {trimmed}。会话令牌和下载内容不会被加密，仅建议在可信网络或内网中使用；公网部署建议使用 Caddy 等提供 HTTPS。"
+                        "警告：正在使用明文 HTTP 连接 {trimmed}。登录密码、会话令牌和下载内容不会被加密，仅建议在可信网络或内网中使用；公网部署建议使用 Caddy 等提供 HTTPS。"
                     );
                 }
             }

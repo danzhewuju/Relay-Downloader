@@ -44,8 +44,15 @@ pub fn read_password(prompt: &str) -> Result<String> {
     if !io::stdin().is_terminal() {
         bail!("当前不是交互终端，无法隐藏输入密码");
     }
-    let password = rpassword::prompt_password(format!("{prompt}："))?;
-    Ok(password)
+    // Use Rust's console-aware stdout instead of writing UTF-8 bytes to CONOUT$
+    // through rpassword's default prompt writer on Windows.
+    let config = rpassword::ConfigBuilder::new()
+        .output_writer(io::stdout())
+        .build();
+    Ok(rpassword::prompt_password_with_config(
+        format!("{prompt}："),
+        config,
+    )?)
 }
 
 pub fn confirm(prompt: &str, default_yes: bool) -> Result<bool> {
