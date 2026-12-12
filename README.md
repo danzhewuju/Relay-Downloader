@@ -36,16 +36,20 @@
 
 ## 快速开始
 
-要求：Rust 1.75+；服务器 Linux（systemd；Caddy 可选）；客户端 Windows/macOS/Linux。
+### 1. 下载或从源码构建
 
-### 1. 构建
+从 [GitHub Releases](https://github.com/danzhewuju/Relay-Downloader/releases) 下载对应系统和架构的 `relay-client-*`（本地客户端）或 `relay-server-*`（中转服务器），解压即可使用，无需安装 Rust。文件名和架构见[发布打包](#发布打包)。
+
+如需从源码构建，使用当前稳定版 Rust：
 
 ```bash
-cargo build --release
-# 产物：target/release/relay-server、target/release/relay
+cargo build --locked --release
+# 产物：target/release/relay-server、target/release/relay（Windows 带 .exe）
 ```
 
 ### 2. 部署服务器
+
+下面以 Linux + systemd 为例。从 Release 下载时，在解压后的服务端目录执行，把命令中的 `target/release/relay-server` 换成 `./relay-server`。在 macOS 或 Windows 上可直接运行 `./relay-server serve` 或 `.\relay-server.exe serve`，通过命令行参数或下文的环境变量配置，不使用 systemd。
 
 ```bash
 sudo useradd --system --home /var/lib/model-relay relay
@@ -285,17 +289,20 @@ sha256sum archive.bin   # 与 relay ls / 清单中的 SHA-256 对照
 - 客户端下载中若会话过期，会报错并保留断点；重新 `relay login` 后重跑同一条 `get` 即续传，不会在下载线程里弹密码。
 - 多文件清单按文件顺序下载；`jobs` 是同一时刻的活动 Range 请求上限，因此总并发不会超过设定值，但不会同时推进多个文件。
 - 目标卷上的大小写折叠冲突会被拒绝并指出条目；Unicode NFC/NFD 归一化冲突首版只做大小写检查，极少数非 NFC 文件名可能在 macOS 上冲突，发布前建议统一文件名。
-- macOS/Linux 客户端代码路径已实现，但本次交付只在 Windows 上实际构建与运行验收；发布前需在真实 macOS/Linux 机器上跑发布门槛。
 
-## 发布打包（建议）
+## 发布打包
 
-| 目标 | 形式 |
-|---|---|
-| Windows x64 | ZIP，含 `relay.exe` |
-| macOS arm64 / x64 | 分别压缩包 |
-| Linux x86_64 / arm64（glibc） | `tar.gz` |
+一个 GitHub Release 同时包含 **Client**（`relay`）和 **Server**（`relay-server`），每个系统和架构各有两个独立压缩包：
 
-每个包附 SHA-256，并在下载页写明已验证的最低系统/glibc 版本；未实测的组合不标为支持。客户端不依赖 Rust、WSL、Docker 或 PowerShell/Bash 脚本。
+| 系统 | 架构 | 下载文件示例（Client / Server） |
+|---|---|---|
+| Linux（glibc，在 Ubuntu 22.04 构建） | x86_64、arm64 | `relay-client-linux-x86_64.tar.gz` / `relay-server-linux-x86_64.tar.gz` |
+| macOS | Apple Silicon（arm64）、Intel（x86_64） | `relay-client-macos-arm64.tar.gz` / `relay-server-macos-arm64.tar.gz` |
+| Windows | x86_64（x64） | `relay-client-windows-x86_64.zip` / `relay-server-windows-x86_64.zip` |
+
+所有包均含许可证；Linux 服务端包还包含 systemd、Caddy 和环境变量配置示例。附件 `SHA256SUMS.txt` 列出所有压缩包的 SHA-256。客户端不需要 Rust、WSL、Docker 或额外脚本。
+
+**维护者发布步骤**：把包含[发布工作流](.github/workflows/release.yml)的完整代码合入默认分支，在 GitHub Releases 新建并发布 Release（包括预发布；草稿和单独推送标签不会触发）。标签需指向包含工作流及完整源码的提交。Actions 在各平台运行测试、编译并检查两个可执行文件的 `--version`；全部通过后，才将 10 个包及校验清单附到同一个 Release。发布页面可能先于附件出现，可在 Actions 查看进度。若要先试跑，可在 Actions 手动运行 **Build release**：只生成构建产物，不修改 Release。
 
 ## 目录结构
 
