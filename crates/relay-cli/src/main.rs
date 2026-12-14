@@ -71,9 +71,9 @@ enum Command {
         #[arg(long)]
         force_lock: bool,
     },
-    /// 删除远端文件记录（不删除本地副本）
+    /// 删除远端文件或清理失败任务记录（保留本地副本）
     Rm {
-        /// 文件 ID（f_…）
+        /// 一个或多个文件 ID（f_…），或单个失败任务 ID（j_…）
         ids: Vec<String>,
         /// 非交互模式必须显式确认
         #[arg(long)]

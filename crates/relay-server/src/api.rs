@@ -30,7 +30,7 @@ use tokio::io::SeekFrom;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, ReadBuf};
 
 use crate::auth::{self, AuthUser};
-use crate::db::{DbResult, DeleteOutcome};
+use crate::db::{DbResult, DeleteJobOutcome, DeleteOutcome};
 use crate::error::ApiError;
 use crate::AppState;
 
@@ -47,7 +47,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/files/:file_id", get(get_file).delete(delete_file))
         .route("/v1/files/:file_id/meta", get(file_meta))
         .route("/v1/jobs", get(list_jobs).post(create_job))
-        .route("/v1/jobs/:job_id", get(job_status))
+        .route("/v1/jobs/:job_id", get(job_status).delete(delete_job))
         .route("/v1/jobs/:job_id/manifest", get(job_manifest))
         .layer(DefaultBodyLimit::max(4 * 1024 * 1024))
         .layer(tower_http::trace::TraceLayer::new_for_http())
@@ -369,6 +369,38 @@ async fn list_jobs(
     Ok(Json(JobListResponse { jobs, next_cursor }))
 }
 
+async fn delete_job(
+    State(state): State<Arc<AppState>>,
+    user: AuthUser,
+    Path(raw_job_id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let job_id = parse_job_id(&raw_job_id).ok_or_else(|| ApiError::not_found("任务不存在"))?;
+    let db = state.db.clone();
+    let user_id = user.user_id;
+    match db_call(move || db.delete_job(user_id, job_id, now())).await? {
+        DeleteJobOutcome::NotFound => Err(ApiError::not_found("任务不存在")),
+        DeleteJobOutcome::NotRemovable => Err(ApiError::conflict(
+            error_codes::JOB_NOT_REMOVABLE,
+            "只能清理失败或文件已全部删除的任务记录",
+        )),
+        DeleteJobOutcome::AlreadyDeleted => Ok(StatusCode::NO_CONTENT),
+        DeleteJobOutcome::Deleted => {
+            // A previously published job can fail a startup integrity check.
+            if let Some(store) = state.packages.clone() {
+                tokio::task::spawn_blocking(move || {
+                    if let Err(error) = store.remove_job(user_id, &user.username, job_id) {
+                        tracing::warn!(job = job_id, "package cleanup failed: {error:#}");
+                    }
+                });
+            }
+            tokio::spawn(async move {
+                crate::gc::collect_garbage(&state).await;
+            });
+            Ok(StatusCode::NO_CONTENT)
+        }
+    }
+}
+
 async fn job_status(
     State(state): State<Arc<AppState>>,
     user: AuthUser,
@@ -384,24 +416,16 @@ async fn job_status(
         return Err(ApiError::not_found("任务不存在"));
     };
     let db = state.db.clone();
-    let files = db_call(move || db.get_job_files(job_id)).await?;
+    let mut files = db_call(move || db.get_job_files(job_id)).await?;
+    files.retain(|file| file.deleted_at.is_none());
 
     let bytes_done: u64 = files.iter().map(|file| file.bytes_done.max(0) as u64).sum();
-    let total: Option<u64> = job
-        .total_bytes
-        .map(|value| value.max(0) as u64)
-        .or_else(|| {
-            if files.iter().all(|file| file.size.is_some()) {
-                Some(
-                    files
-                        .iter()
-                        .map(|file| file.size.unwrap_or(0).max(0) as u64)
-                        .sum(),
-                )
-            } else {
-                None
-            }
-        });
+    // The published total includes files that may have been deleted since.
+    let total = files
+        .iter()
+        .map(|file| file.size.map(|size| size.max(0) as u64))
+        .sum::<Option<u64>>()
+        .or_else(|| job.total_bytes.map(|size| size.max(0) as u64));
     let status = JobState::from_db(&job.status).unwrap_or(JobState::Queued);
     let file_progress = files
         .into_iter()

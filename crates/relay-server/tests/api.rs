@@ -321,6 +321,40 @@ async fn job_list_is_account_scoped_and_pages_newest_first() {
         .unwrap();
     assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
     assert_eq!(error_code(&invalid.json().await.unwrap()), "invalid_cursor");
+
+    let remove = |id: &str, token: &str| {
+        env.client
+            .delete(format!("{endpoint}/{id}"))
+            .bearer_auth(token)
+    };
+    assert_eq!(
+        remove(newest, &other_token).send().await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        remove(oldest, &token).send().await.unwrap().status(),
+        StatusCode::CONFLICT
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            remove(newest, &token).send().await.unwrap().status(),
+            StatusCode::NO_CONTENT
+        );
+    }
+    // The deleted job between the newest and oldest must not consume a page slot.
+    let page: relay_protocol::JobListResponse = list(&token)
+        .query(&[("limit", 2)])
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(page.jobs.len(), 2);
+    assert_eq!(page.jobs[1].job_id, oldest);
+    assert!(page.next_cursor.is_none());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -554,6 +588,31 @@ async fn full_cache_download_delete_flow() {
         .expect("partial job");
     let job: Value = response.json().await.expect("partial job json");
     assert_eq!(job["status"], "partial");
+    assert_eq!(job["files"].as_array().unwrap().len(), 2);
+    assert_eq!(job["bytes_total"], 4096);
+    assert_eq!(job["bytes_done"], 4096);
+    let list_jobs = || {
+        env.client
+            .get(format!("{}/v1/jobs", env.base))
+            .bearer_auth(&token)
+    };
+    let page: relay_protocol::JobListResponse =
+        list_jobs().send().await.unwrap().json().await.unwrap();
+    assert_eq!(page.jobs.len(), 1);
+    assert_eq!(page.jobs[0].first_path.as_deref(), Some("config.json"));
+    assert_eq!(page.jobs[0].file_count, 2);
+    assert_eq!(page.jobs[0].bytes_total, Some(4096));
+    assert_eq!(page.jobs[0].bytes_done, 4096);
+    assert_eq!(
+        env.client
+            .delete(format!("{}/v1/jobs/{job_id}", env.base))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
     let response = env
         .client
         .get(format!("{}/v1/jobs/{job_id}/manifest", env.base))
@@ -607,6 +666,14 @@ async fn full_cache_download_delete_flow() {
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
     }
     wait_until(|| !job_package_dir.exists()).await;
+    let page: relay_protocol::JobListResponse =
+        list_jobs().send().await.unwrap().json().await.unwrap();
+    assert!(page.jobs.is_empty());
+    assert!(page.next_cursor.is_none());
+    let removed = wait_ready(&env, &token, &job_id).await;
+    assert_eq!(removed["status"], "removed");
+    assert_eq!(removed["files"], json!([]));
+    assert_eq!(removed["bytes_total"], 0);
     let response = env
         .client
         .get(format!("{}/v1/jobs/{job_id}/manifest", env.base))

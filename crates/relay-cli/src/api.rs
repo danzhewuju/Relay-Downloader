@@ -267,6 +267,14 @@ impl ApiClient {
         self.send_json(request).await
     }
 
+    pub async fn delete_job(&self, job_id: &str) -> Result<(), ApiError> {
+        let request = self
+            .client
+            .delete(self.endpoint(&format!("/v1/jobs/{job_id}")));
+        self.send(request).await?;
+        Ok(())
+    }
+
     pub async fn job_manifest(&self, job_id: &str) -> Result<ManifestResponse, ApiError> {
         let request = self
             .client

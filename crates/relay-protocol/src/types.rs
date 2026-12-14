@@ -436,6 +436,7 @@ pub mod error_codes {
     pub const SOURCE_NOT_ALLOWED: &str = "source_not_allowed";
     pub const IDEMPOTENCY_CONFLICT: &str = "idempotency_conflict";
     pub const JOB_NOT_READY: &str = "job_not_ready";
+    pub const JOB_NOT_REMOVABLE: &str = "job_not_removable";
     pub const JOB_PARTIAL: &str = "job_partial";
     pub const JOB_REMOVED: &str = "job_removed";
     pub const JOB_FAILED: &str = "job_failed";

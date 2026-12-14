@@ -44,7 +44,8 @@ macOS 或 Windows 也可以直接运行服务端二进制，不使用 systemd。
 | `relay get j_17` | 下载整个就绪任务（`partial` 时提示并可选下载剩余文件） |
 | `relay get f_42` | 仅下载一个文件 |
 | `relay get … -j 8 -o D:\Temp --single-stream --force-lock` | 本次覆盖并发/目录；单流降级；接管遗留锁 |
-| `relay rm f_42 [--yes]` | 预览后删除远端文件记录，不删除本地副本 |
+| `relay rm f_42 [--yes]` | 删除远端文件，保留本地副本。最后一个文件删除后，任务自动移出列表 |
+| `relay rm j_17 [--yes]` | 清理单个失败任务及其残留缓存。也可在任务列表输入 `d 序号` 并确认。运行中或仍可下载的任务受保护 |
 | `relay config [--show]` | 显示配置文件路径并在交互模式修改 |
 
 `-j/--jobs`、`-o/--out` 只影响本次运行。`--single-stream` 用于中间层忽略 Range（返回 200）时明确改为单流；默认情况下分段任务遇到 200 会停止并给出提示，绝不会把整个响应写到错误偏移。
@@ -118,8 +119,9 @@ chunk_mb = 4
 | `GET /v1/files?cursor=&limit=&q=` | 按缓存时间与文件 ID 稳定倒序、游标分页；只列已发布且未删除文件 |
 | `DELETE /v1/files/{id}` | 删除一条文件记录；重复删除 204；未知/他人 404；所属任务转 `partial` 或 `removed` |
 | `POST /v1/jobs` | 清单 → `202 {job_id,status}`；`Idempotency-Key` 按账号隔离 |
-| `GET /v1/jobs?cursor=&limit=` | 只列当前账号的任务，提交顺序倒序；返回状态、首个文件路径、文件数、字节进度和 `next_cursor`；默认 50 条，每页最多 100 条 |
-| `GET /v1/jobs/{id}` | 状态、已取字节、逐文件进度与可读错误；未知总长用 `null` |
+| `GET /v1/jobs?cursor=&limit=` | 当前账号的任务按提交时间倒序，分页前排除 `removed`。首个文件路径、文件数、字节进度只统计剩余文件。返回 `next_cursor`，默认 50 条，每页最多 100 条 |
+| `GET /v1/jobs/{id}` | 状态、剩余文件的进度与可读错误。未知总长用 `null`。按原 ID 查询已移除任务仍返回 `removed` 和空文件列表 |
+| `DELETE /v1/jobs/{id}` | 清理失败任务并释放缓存引用，返回 204。已移除的任务重复删除仍返回 204。运行中、`ready` 或 `partial` 返回 409，未知或他人任务返回 404 |
 | `GET /v1/jobs/{id}/manifest` | 仅 `ready`；`partial` 409、`removed` 410、失败 409 |
 | `GET /v1/files/{id}/meta` | 所属清单、相对路径、长度、SHA-256（`partial` 时仍有效） |
 | `HEAD /v1/files/{id}` | `Content-Length`、`Accept-Ranges`、强 `ETag`（引号包 SHA-256） |

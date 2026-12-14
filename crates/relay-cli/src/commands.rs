@@ -806,15 +806,56 @@ async fn get(
 // rm
 // ---------------------------------------------------------------------------
 
+async fn remove_job_record(session: &Session, id: &str, yes: bool) -> Result<()> {
+    let job = read_job_status(&session.api, id).await?;
+    match job.status {
+        JobState::Failed | JobState::Removed => {}
+        JobState::Ready | JobState::Partial => {
+            bail!("任务仍有远端文件，请按文件 ID 删除。删完最后一个文件后，任务会自动移出列表。")
+        }
+        _ => bail!("任务仍在进行中，无法删除记录。"),
+    }
+    println!(
+        "服务器：{}  账号：{}",
+        session.api.server(),
+        session.config.username
+    );
+    print_job_details(&job);
+    if !yes {
+        if !ui::is_interactive_terminal() {
+            bail!("非交互终端删除必须同时加 --yes");
+        }
+        if !ui::confirm(
+            &format!("确认删除任务 {id} 的记录并清理其远端缓存？本地副本会保留。"),
+            false,
+        )? {
+            println!("已取消。");
+            return Ok(());
+        }
+    }
+    match session.api.delete_job(id).await {
+        Ok(()) => println!("已移除任务记录 {id}。"),
+        Err(error) if error.status == Some(StatusCode::METHOD_NOT_ALLOWED) => {
+            bail!("当前服务器不支持删除任务记录，请升级服务端。")
+        }
+        Err(error) => return Err(error).context("删除任务记录失败"),
+    }
+    Ok(())
+}
+
 async fn rm(globals: &Globals, ids: Vec<String>, yes: bool) -> Result<i32> {
     if ids.is_empty() {
-        bail!("请至少指定一个文件 ID（f_…）");
+        bail!("请指定文件 ID（f_…）或单个失败任务 ID（j_…）");
     }
     let session = Session::open(globals, ui::is_interactive_terminal()).await?;
+    if ids.len() == 1 && parse_job_id(&ids[0]).is_some() {
+        remove_job_record(&session, &ids[0], yes).await?;
+        return Ok(0);
+    }
     let mut selected = Vec::new();
     for id in &ids {
         if parse_file_id(id).is_none() {
-            bail!("删除只针对单个文件，请使用 f_ 开头的文件 ID（收到 {id}）");
+            bail!("批量删除只支持文件 ID（f_…），请单独指定一个任务 ID 清理记录（收到 {id}）");
         }
         match session.api.file_meta(id).await {
             Ok(meta) => selected.push(meta),
@@ -1175,6 +1216,23 @@ async fn menu_browse(session: &Session) -> Result<()> {
 
 const JOBS_PER_PAGE: u32 = 15;
 
+#[derive(Debug, PartialEq, Eq)]
+enum JobChoice<'a> {
+    Details(&'a str),
+    Delete(&'a str),
+}
+
+fn job_choice<'a>(choice: &str, jobs: &'a [JobListItem]) -> Option<JobChoice<'a>> {
+    let delete = choice.strip_prefix(['d', 'D']);
+    let number = delete.unwrap_or(choice).trim().parse::<usize>().ok()?;
+    let id = &jobs.get(number.checked_sub(1)?)?.job_id;
+    Some(if delete.is_some() {
+        JobChoice::Delete(id)
+    } else {
+        JobChoice::Details(id)
+    })
+}
+
 fn job_list_rows(jobs: &[JobListItem]) -> Vec<Vec<String>> {
     jobs.iter()
         .enumerate()
@@ -1213,7 +1271,11 @@ async fn menu_view_job(session: &Session) -> Result<()> {
             }
             Err(error) => return Err(error).context("无法加载任务列表"),
         };
-        if page.jobs.is_empty() && cursors.len() == 1 {
+        if page.jobs.is_empty() {
+            if cursors.len() > 1 {
+                cursors.pop();
+                continue;
+            }
             println!("当前账号暂无任务。可在主菜单选择「新建下载」。");
             return Ok(());
         }
@@ -1223,6 +1285,13 @@ async fn menu_view_job(session: &Session) -> Result<()> {
             &job_list_rows(&page.jobs),
         );
         let mut prompt = String::from("输入序号查看详情");
+        if page
+            .jobs
+            .iter()
+            .any(|job| matches!(job.status, JobState::Failed | JobState::Removed))
+        {
+            prompt.push_str(" / d 序号 删除记录");
+        }
         if cursors.len() > 1 {
             prompt.push_str(" / p 上一页");
         }
@@ -1247,18 +1316,18 @@ async fn menu_view_job(session: &Session) -> Result<()> {
                     break;
                 }
                 _ => {
-                    let selected = choice
-                        .parse::<usize>()
-                        .ok()
-                        .and_then(|index| index.checked_sub(1))
-                        .and_then(|index| page.jobs.get(index));
-                    if let Some(job) = selected {
-                        if let Err(error) = menu_job_details(session, &job.job_id).await {
-                            eprintln!("错误：{error:#}");
+                    let result = match job_choice(&choice, &page.jobs) {
+                        Some(JobChoice::Delete(id)) => remove_job_record(session, id, false).await,
+                        Some(JobChoice::Details(id)) => menu_job_details(session, id).await,
+                        None => {
+                            println!("无效选项，请输入本页显示的序号或操作。");
+                            continue;
                         }
-                        break;
+                    };
+                    if let Err(error) = result {
+                        eprintln!("错误：{error:#}");
                     }
-                    println!("无效选项，请输入本页显示的序号或操作。");
+                    break;
                 }
             }
         }
@@ -1326,6 +1395,25 @@ async fn menu_job_details(session: &Session, id: &str) -> Result<()> {
 #[cfg(test)]
 mod job_view_tests {
     use super::*;
+
+    #[test]
+    fn delete_uses_the_displayed_row_and_requires_an_explicit_prefix() {
+        let page = ["j_5", "j_4"].map(|id| JobListItem {
+            job_id: id.into(),
+            status: JobState::Failed,
+            first_path: None,
+            file_count: 1,
+            bytes_done: 0,
+            bytes_total: None,
+            created_at: chrono::Utc::now(),
+        });
+        assert_eq!(job_choice("2", &page), Some(JobChoice::Details("j_4")));
+        assert_eq!(job_choice("d 2", &page), Some(JobChoice::Delete("j_4")));
+        assert_eq!(job_choice("D1", &page), Some(JobChoice::Delete("j_5")));
+        for invalid in ["d", "d 0", "d 3", "d 1 2", "d j_4"] {
+            assert_eq!(job_choice(invalid, &page), None);
+        }
+    }
 
     #[test]
     fn fetch_speed_counts_only_bytes_transferred_since_sampling() {

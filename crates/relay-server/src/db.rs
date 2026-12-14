@@ -132,6 +132,14 @@ pub enum DeleteOutcome {
     NotFound,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeleteJobOutcome {
+    Deleted,
+    AlreadyDeleted,
+    NotRemovable,
+    NotFound,
+}
+
 #[derive(Debug, Clone)]
 pub struct Database {
     path: Arc<PathBuf>,
@@ -448,16 +456,17 @@ impl Database {
         limit: u32,
     ) -> DbResult<Vec<JobSummaryRow>> {
         let conn = self.conn()?;
-        // Bound the jobs first, then read file metadata only for this page.
+        // Exclude tombstones before LIMIT, including jobs removed before upgrade.
         let mut stmt = conn.prepare(
             "SELECT j.id, j.status, j.created_at,
-                    (SELECT path FROM job_files WHERE job_id = j.id ORDER BY id LIMIT 1),
+                    (SELECT path FROM job_files WHERE job_id = j.id AND deleted_at IS NULL ORDER BY id LIMIT 1),
                     COUNT(f.id), COALESCE(SUM(MAX(f.bytes_done, 0)), 0),
-                    COALESCE(j.total_bytes,
-                        CASE WHEN COUNT(f.size) = COUNT(f.id) THEN SUM(MAX(f.size, 0)) END)
+                    CASE WHEN COUNT(f.size) = COUNT(f.id) THEN SUM(MAX(f.size, 0))
+                         ELSE j.total_bytes END
              FROM (SELECT id, status, created_at, total_bytes FROM jobs
-                   WHERE user_id = ?1 AND id <= ?2 ORDER BY id DESC LIMIT ?3) AS j
-             LEFT JOIN job_files f ON f.job_id = j.id
+                   WHERE user_id = ?1 AND id <= ?2 AND status != 'removed'
+                   ORDER BY id DESC LIMIT ?3) AS j
+             LEFT JOIN job_files f ON f.job_id = j.id AND f.deleted_at IS NULL
              GROUP BY j.id ORDER BY j.id DESC",
         )?;
         let max_id = before.map_or(i64::MAX, |id| id.saturating_sub(1));
@@ -868,11 +877,42 @@ impl Database {
         .map_err(DbError::from)
     }
 
+    /// Only failed jobs need explicit cleanup. Keep IDs for idempotent retries
+    /// and release any files cached before the failure in the same transaction.
+    pub fn delete_job(&self, user_id: i64, job_id: i64, now: i64) -> DbResult<DeleteJobOutcome> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let status: Option<String> = tx
+            .query_row(
+                "SELECT status FROM jobs WHERE id = ?1 AND user_id = ?2",
+                params![job_id, user_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match status.as_deref() {
+            None => return Ok(DeleteJobOutcome::NotFound),
+            Some("removed") => return Ok(DeleteJobOutcome::AlreadyDeleted),
+            Some("failed") => {}
+            _ => return Ok(DeleteJobOutcome::NotRemovable),
+        }
+        tx.execute(
+            "UPDATE job_files SET deleted_at = ?1, blob_id = NULL, error = NULL
+             WHERE job_id = ?2 AND deleted_at IS NULL",
+            params![now, job_id],
+        )?;
+        tx.execute(
+            "UPDATE jobs SET status = 'removed', error = NULL, updated_at = ?1 WHERE id = ?2",
+            params![now, job_id],
+        )?;
+        tx.commit()?;
+        Ok(DeleteJobOutcome::Deleted)
+    }
+
     /// Logical delete. Tombstones answer 204 on repeat, hide from `ls`, and
     /// release the blob reference; unselected files stay downloadable.
     pub fn delete_file(&self, user_id: i64, file_id: i64, now: i64) -> DbResult<DeleteOutcome> {
         let mut conn = self.conn()?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let row: Option<(i64, i64, Option<i64>, String)> = tx
             .query_row(
                 "SELECT jf.id, jf.job_id, jf.deleted_at, j.status
@@ -1074,6 +1114,7 @@ mod tests {
             DeleteOutcome::AlreadyDeleted { job_id: job }
         );
         assert_eq!(db.get_job_unscoped(job).unwrap().unwrap().status, "removed");
+        assert!(db.list_jobs(user, None, 10).unwrap().is_empty());
         assert!(db
             .list_published_files(user, None, 10, None)
             .unwrap()
@@ -1081,6 +1122,38 @@ mod tests {
         // The tombstone releases the blob reference.
         assert_eq!(db.blob_ref_count(blob).unwrap(), 0);
         assert!(db.delete_blob_if_unreferenced(blob).unwrap());
+    }
+
+    #[test]
+    fn removing_failed_job_releases_only_its_own_blob_references() {
+        let (_dir, db) = db();
+        let user = add_user(&db, "demo");
+        let ready = create_job(&db, user);
+        let failed = create_job(&db, user);
+        let sha = "a".repeat(64);
+        let blob = db.ensure_blob(&sha, 10, "blobs/aa/file", 100).unwrap();
+        for job in [ready, failed] {
+            let file = db.get_job_files(job).unwrap().remove(0);
+            db.finish_file(file.id, job, &sha, 10, blob, 100).unwrap();
+        }
+        db.publish_job(ready, "m_1_x", 10, 100).unwrap();
+        db.set_job_verifying(failed, 110).unwrap();
+        assert_eq!(
+            db.delete_job(user, failed, 120).unwrap(),
+            DeleteJobOutcome::NotRemovable
+        );
+        assert_eq!(db.blob_ref_count(blob).unwrap(), 2);
+        db.fail_job(failed, "verification failed", 130).unwrap();
+        assert_eq!(
+            db.delete_job(user, failed, 140).unwrap(),
+            DeleteJobOutcome::Deleted
+        );
+        assert_eq!(db.blob_ref_count(blob).unwrap(), 1);
+        assert!(!db.delete_blob_if_unreferenced(blob).unwrap());
+        let visible = db.list_jobs(user, None, 10).unwrap();
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].id, ready);
+        assert_eq!(db.manifest_files_for_job(ready).unwrap().len(), 1);
     }
 
     #[test]
