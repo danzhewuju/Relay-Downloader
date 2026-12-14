@@ -1,0 +1,40 @@
+crates/relay-protocol/src/types.rs
+  s_e3856633b38642::t_149595daa1cd41 439
+doc/reference.md
+  s_e3856633b38642::t_1d1e3a8b83fb77 47-48,122-124
+crates/relay-cli/src/api.rs
+  s_e3856633b38642::t_a2f309e035c525 270-277
+crates/relay-cli/src/commands.rs
+  s_e3856633b38642::t_a2f309e035c525 809-826
+  s_e3856633b38642::t_1d1e3a8b83fb77 1288-1293
+README.md
+  s_e3856633b38642::t_1d1e3a8b83fb77 107-110
+crates/relay-server/src/db.rs
+  s_e3856633b38642::t_e9c9784e055f0d 135-142,459,462,467-469,880-884,892-910,915
+  s_e3856633b38642::t_375922420afc5b 1141-1144,1147-1150
+  s_e3856633b38642::t_94929231b1c523 464-465,1117,1127-1140,1145-1146,1151-1156
+  s_e3856633b38642::t_07a51a2dd0d340 885-891
+crates/relay-server/tests/api.rs
+  s_e3856633b38642::t_576a0941b3e614 324,338,343-346,355-357,591-593,601-605,671-676
+  s_e3856633b38642::t_07a51a2dd0d340 325-337,339-342,347-354,594-600,606-615,669-670
+crates/relay-server/src/api.rs
+  s_e3856633b38642::t_375922420afc5b 424-425
+  s_e3856633b38642::t_149595daa1cd41 33,50,372-403,419-420
+  s_e3856633b38642::t_94929231b1c523 423,426-428
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.4.54-trip",
+  "base_commit_sha": "f596ae9d872e82b7df0955fcad595ff08be489f5",
+  "prompts": {},
+  "sessions": {
+    "s_e3856633b38642": {
+      "agent_id": {
+        "tool": "deepseekharness",
+        "id": "session-7870eb62-f2c8-4ac8-a3e6-f9b95d67be55",
+        "model": "codex/gpt-6.3-astra"
+      },
+      "human_author": null
+    }
+  }
+}
