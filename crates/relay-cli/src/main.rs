@@ -9,8 +9,18 @@ use relay_cli::commands::{self, Action, Globals};
 #[command(
     name = "relay",
     version,
-    about = "Relay Downloader 原生客户端：缓存式下载中转的分段续传下载",
-    long_about = "不指定子命令时进入交互菜单；首次运行会引导配置服务器、账号和下载目录。"
+    about = "Relay Downloader 下载中转客户端。直接运行 relay 打开交互菜单。",
+    long_about = "运行 relay 打开交互菜单，首次使用时按提示配置服务器、账号和下载目录。\n\
+                  也可以直接运行以下子命令，菜单和命令行共用配置和登录会话。",
+    after_long_help = "常用流程
+  relay login
+  relay pull https://files.example.org/model.gguf
+  relay jobs
+  relay status j_1 --watch
+  relay get j_1
+
+pull 让服务器从源站取回文件，get 才会下载到本机。请用实际的任务 ID 替换 j_1。
+用 relay ls 查看可下载的文件 ID，或用 relay <子命令> --help 查看详细用法。"
 )]
 struct Cli {
     /// 使用指定的配置文件，而不是平台默认位置
@@ -32,35 +42,60 @@ enum Command {
     Login,
     /// 撤销服务端会话并删除本地凭据
     Logout,
-    /// 提交下载任务（单个 URL 或 --manifest 清单文件）
+    /// 提交服务端取件任务（单个 URL 或 JSON 清单）
+    #[command(after_long_help = "示例
+  relay pull https://files.example.org/model.gguf --wait
+  relay pull https://files.example.org/download/ --path weights/model.gguf
+  relay pull --manifest files.json")]
     Pull {
-        /// 模型文件 URL，或清单 JSON 路径
+        /// 文件直链，使用 --manifest 时填写本地 JSON 清单路径
         source: String,
-        /// 把 source 当作 JSON 清单文件
+        /// 从本地 JSON 清单提交多个文件
         #[arg(long)]
         manifest: bool,
-        /// 提交后等待服务端取件完成
+        /// 指定单个 URL 对应的相对文件路径，例如 weights/model.gguf
+        #[arg(long, conflicts_with = "manifest", value_name = "相对路径")]
+        path: Option<String>,
+        /// 等待服务端取件完成后退出，下载到本机请另用 relay get
         #[arg(long)]
         wait: bool,
+    },
+    /// 列出当前账号的任务 ID、状态和取件进度（最新在前）
+    Jobs {
+        /// 每页数量（1-100）
+        #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u32).range(1..=100))]
+        limit: u32,
+        /// 自动翻页列出全部任务
+        #[arg(long)]
+        all: bool,
+    },
+    /// 查看任务详情，使用 --watch 持续跟踪服务端取件
+    Status {
+        /// 任务 ID（j_…）
+        id: String,
+        /// 持续跟踪，任务失败或已移除时返回 1。Ctrl+C 只退出跟踪
+        #[arg(long)]
+        watch: bool,
     },
     /// 列出当前账号已发布的远端文件
     Ls {
         /// 按名称筛选
         q: Option<String>,
         /// 每页数量（1-200）
-        #[arg(long, default_value_t = 50)]
+        #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u32).range(1..=200))]
         limit: u32,
         /// 自动翻页列出全部
         #[arg(long)]
         all: bool,
     },
-    /// 下载任务或单个文件；同目录再次执行即续传
+    /// 下载任务或文件到本机，在同目录再次执行即可续传
     Get {
         /// 任务 ID（j_…）或文件 ID（f_…）
+        #[arg(required = true, value_name = "ID")]
         ids: Vec<String>,
-        /// 本次运行的并发分段数
-        #[arg(short = 'j', long, value_name = "N")]
-        jobs: Option<usize>,
+        /// 本次运行的并发分段数（1-64）
+        #[arg(short = 'j', long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=relay_protocol::MAX_JOBS as i64))]
+        jobs: Option<u32>,
         /// 本次运行的下载目录
         #[arg(short = 'o', long, value_name = "目录")]
         out: Option<PathBuf>,
@@ -74,15 +109,11 @@ enum Command {
     /// 删除远端文件或清理失败任务记录（保留本地副本）
     Rm {
         /// 一个或多个文件 ID（f_…），或单个失败任务 ID（j_…）
+        #[arg(required = true, value_name = "ID")]
         ids: Vec<String>,
         /// 非交互模式必须显式确认
         #[arg(long)]
         yes: bool,
-    },
-    /// 查看服务端取件进度与文件状态
-    Status {
-        /// 任务 ID（j_…）
-        id: String,
     },
     /// 显示或交互修改配置
     Config {
@@ -100,12 +131,15 @@ impl From<Command> for Action {
             Command::Pull {
                 source,
                 manifest,
+                path,
                 wait,
             } => Action::Pull {
                 source,
                 manifest,
+                path,
                 wait,
             },
+            Command::Jobs { limit, all } => Action::Jobs { limit, all },
             Command::Ls { q, limit, all } => Action::Ls {
                 query: q,
                 limit,
@@ -119,13 +153,13 @@ impl From<Command> for Action {
                 force_lock,
             } => Action::Get {
                 ids,
-                jobs,
+                jobs: jobs.map(|count| count as usize),
                 out,
                 single_stream,
                 force_lock,
             },
             Command::Rm { ids, yes } => Action::Rm { ids, yes },
-            Command::Status { id } => Action::Status { id },
+            Command::Status { id, watch } => Action::Status { id, watch },
             Command::Config { show } => Action::Config { show },
         }
     }
@@ -145,6 +179,68 @@ async fn main() {
         Err(error) => {
             eprintln!("错误：{error:#}");
             std::process::exit(1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::error::ErrorKind;
+
+    #[test]
+    fn menu_is_the_default_and_job_options_reach_dispatch() {
+        assert!(Cli::try_parse_from(["relay"]).unwrap().command.is_none());
+        let action =
+            |args: &[&str]| Action::from(Cli::try_parse_from(args).unwrap().command.unwrap());
+        assert!(matches!(
+            action(&["relay", "jobs", "--limit", "100", "--all"]),
+            Action::Jobs {
+                limit: 100,
+                all: true
+            }
+        ));
+        assert!(matches!(
+            action(&["relay", "status", "j_1", "--watch"]),
+            Action::Status { id, watch: true } if id == "j_1"
+        ));
+        assert!(matches!(
+            action(&["relay", "pull", "https://example.org/", "--path", "a/b", "--wait"]),
+            Action::Pull { path: Some(path), wait: true, manifest: false, .. } if path == "a/b"
+        ));
+        assert!(matches!(
+            action(&["relay", "pull", "--manifest", "files.json"]),
+            Action::Pull {
+                manifest: true,
+                path: None,
+                wait: false,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn rejects_missing_ids_conflicting_source_options_and_invalid_limits() {
+        for command in ["get", "rm"] {
+            let err = Cli::try_parse_from(["relay", command]).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::MissingRequiredArgument);
+        }
+        let err = Cli::try_parse_from(["relay", "pull", "--manifest", "x.json", "--path", "a"])
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
+        for (args, max) in [
+            (vec!["relay", "ls", "--limit"], 200),
+            (vec!["relay", "jobs", "--limit"], 100),
+            (
+                vec!["relay", "get", "j_1", "--jobs"],
+                relay_protocol::MAX_JOBS,
+            ),
+        ] {
+            for n in [0, 1, max, max + 1] {
+                let value = n.to_string();
+                let parsed = Cli::try_parse_from(args.iter().copied().chain([value.as_str()]));
+                assert_eq!(parsed.is_ok(), (1..=max).contains(&n), "{args:?} {n}");
+            }
         }
     }
 }

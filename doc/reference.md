@@ -35,12 +35,13 @@ macOS 或 Windows 也可以直接运行服务端二进制，不使用 systemd。
 
 | 命令 | 说明 |
 |---|---|
-| `relay` | 交互菜单；首次运行引导配置 |
+| `relay` | 进入[交互菜单](../README.md#菜单与命令行对照)，首次运行引导配置，按 `?` 查看快捷命令 |
 | `relay login` / `relay logout` | 登录并保存会话 / 撤销服务端会话并删除本地凭据 |
-| `relay pull <url>` | 提交单文件任务，返回 `j_…` |
-| `relay pull --manifest <file> [--wait]` | 提交多文件任务；`--wait` 等待服务端取件 |
-| `relay status j_17` | 服务端取件进度与逐文件状态 |
-| `relay ls [关键词] [--limit N] [--all]` | 列出当前账号已发布且未删除的远端文件 |
+| `relay pull <url> [--path 相对路径] [--wait]` | 提交单个 URL。可用 `--path weights/model.gguf` 自定义文件名或补充缺失的文件名 |
+| `relay pull --manifest <file> [--wait]` | 提交 JSON 清单。`--manifest` 与 `--path` 互斥 |
+| `relay jobs [--limit N] [--all]` | 按最新在前列出任务，默认每页 50 条，范围 1–100 |
+| `relay status j_17 [--watch]` | 查看逐文件进度。`--watch` 持续跟踪至任务结束，Ctrl+C 可停止跟踪 |
+| `relay ls [关键词] [--limit N] [--all]` | 按路径筛选可下载的远端文件，默认每页 50 条，范围 1–200 |
 | `relay get j_17` | 下载整个就绪任务（`partial` 时提示并可选下载剩余文件） |
 | `relay get f_42` | 仅下载一个文件 |
 | `relay get … -j 8 -o D:\Temp --single-stream --force-lock` | 本次覆盖并发/目录；单流降级；接管遗留锁 |
@@ -48,9 +49,11 @@ macOS 或 Windows 也可以直接运行服务端二进制，不使用 systemd。
 | `relay rm j_17 [--yes]` | 清理单个失败任务及其残留缓存。也可在任务列表输入 `d 序号` 并确认。运行中或仍可下载的任务受保护 |
 | `relay config [--show]` | 显示配置文件路径并在交互模式修改 |
 
-`-j/--jobs`、`-o/--out` 只影响本次运行。`--single-stream` 用于中间层忽略 Range（返回 200）时明确改为单流；默认情况下分段任务遇到 200 会停止并给出提示，绝不会把整个响应写到错误偏移。
+`jobs` 和 `ls` 默认显示第一页，`--all` 逐页输出全部结果。`pull --wait` 只等待服务端取件，随后可用 `get` 下载到本机。非交互终端执行 `rm` 必须加 `--yes`。
 
-退出码：`0` 成功；`1` 有任何文件未完成或操作失败。
+`get` 的 `-j/--jobs`（1–64）和 `-o/--out` 只影响本次下载。中间层忽略 Range 请求并返回 200 时，默认停止分段下载。可用 `--single-stream` 改用单流。
+
+退出码 `0` 表示操作成功，`1` 表示运行失败，命令行参数解析失败返回 `2`。普通 `status` 成功查到失败任务时返回 `0`，`status --watch` 遇到失败或已移除任务返回 `1`。
 
 ## 客户端配置
 
@@ -69,6 +72,8 @@ chunk_mb = 4
 ```
 
 优先级：**本次命令行参数 > 用户配置 > 内置默认值**。会话令牌不写入 TOML；没有可用凭据库时不会退化为明文文件，而只在当前交互进程内存中保留。`--config <路径>` 可临时指定配置文件。
+
+`--server` 或 `--username` 指定的身份仅本次生效。要永久切换，直接运行 `relay config` 或在主菜单选择 `4`。回车沿用当前设置，输入 `/cancel` 放弃修改。切换服务器或账号时先验证登录，失败则继续使用原配置。
 
 ## 服务端环境变量
 

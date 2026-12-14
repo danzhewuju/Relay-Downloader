@@ -3,7 +3,7 @@
 use std::io::{self, IsTerminal, Write};
 
 use anyhow::{bail, Result};
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub fn is_interactive_terminal() -> bool {
     io::stdin().is_terminal() && io::stdout().is_terminal()
@@ -69,16 +69,76 @@ pub fn confirm(prompt: &str, default_yes: bool) -> Result<bool> {
     }
 }
 
-pub fn truncate(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
+/// Keep both the model name and the shard number / extension visible.
+fn shorten_path(text: &str, columns: usize) -> String {
+    if text.width() <= columns {
         return text.to_owned();
     }
-    let mut result = String::new();
-    for character in text.chars().take(max_chars.saturating_sub(1)) {
-        result.push(character);
+    let mut left = 0;
+    let mut used = 0;
+    // Leave room for a complete "00001-of-00002.gguf" suffix on narrow screens.
+    let prefix_limit = (columns / 2).min(columns.saturating_sub(20).max(4));
+    for c in text.chars() {
+        let width = c.width().unwrap_or(0);
+        if used + width > prefix_limit {
+            break;
+        }
+        left += c.len_utf8();
+        used += width;
     }
-    result.push('…');
-    result
+    let mut right = text.len();
+    for c in text[left..].chars().rev() {
+        let width = c.width().unwrap_or(0);
+        if used + width + 1 > columns {
+            break;
+        }
+        right -= c.len_utf8();
+        used += width;
+    }
+    format!("{}…{}", &text[..left], &text[right..])
+}
+
+/// Only shorten paths in terminal lists. Details and piped output stay complete.
+pub fn print_listing(
+    headers: &[&str],
+    mut rows: Vec<Vec<String>>,
+    path_column: usize,
+    numbered: bool,
+) {
+    if io::stdout().is_terminal() {
+        let width = console::Term::stdout()
+            .size_checked()
+            .map_or(100, |(_, w)| w as usize);
+        let fixed: usize = headers
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != path_column)
+            .map(|(i, header)| {
+                rows.iter()
+                    .map(|row| row[i].width())
+                    .max()
+                    .unwrap_or(0)
+                    .max(header.width())
+                    + 2
+            })
+            .sum();
+        let space = width
+            .saturating_sub(fixed + if numbered { 6 } else { 0 })
+            .max(12);
+        for row in &mut rows {
+            row[path_column] = shorten_path(&row[path_column], space);
+        }
+    }
+    if numbered {
+        let mut headers = headers.to_vec();
+        headers.insert(0, "序号");
+        for (index, row) in rows.iter_mut().enumerate() {
+            row.insert(0, (index + 1).to_string());
+        }
+        print_table(&headers, &rows);
+    } else {
+        print_table(headers, &rows);
+    }
 }
 
 /// Very small fixed-width table renderer (display-width aware for CJK).
@@ -107,7 +167,7 @@ pub fn print_table(headers: &[&str], rows: &[Vec<String>]) {
 
     let header_cells: Vec<String> = headers.iter().map(|header| (*header).to_owned()).collect();
     println!("{}", format_row(&header_cells));
-    let total_width: usize = widths.iter().map(|width| width + 2).sum();
+    let total_width = widths.iter().sum::<usize>() + 2 * widths.len().saturating_sub(1);
     println!("{}", "-".repeat(total_width.min(120)));
     for row in rows {
         println!("{}", format_row(row));
@@ -119,8 +179,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn truncation_keeps_char_boundaries() {
-        assert_eq!(truncate("short", 10), "short");
-        assert_eq!(truncate("中文目录/权重.bin", 6), "中文目录/…");
+    fn truncation_fits_terminal_cells_and_preserves_the_suffix() {
+        assert_eq!(shorten_path("short", 10), "short");
+        let path = shorten_path("中文目录/模型权重-00002.gguf", 20);
+        assert!(path.width() <= 20);
+        assert!(path.starts_with("中文"));
+        assert!(path.ends_with("002.gguf"));
+        let shard = shorten_path("Qwen4-35B-A3B-Q4_K_M-00001-of-00002.gguf", 26);
+        assert!(shard.ends_with("00001-of-00002.gguf"));
     }
 }

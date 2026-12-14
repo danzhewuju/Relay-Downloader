@@ -22,6 +22,12 @@ use crate::creds::CredentialStore;
 use crate::download::{self, DownloadOptions, DownloadSummary, RemoteFile};
 use crate::ui;
 
+mod browse;
+use browse::{
+    fetch_job_page, menu_browse, menu_new_download, menu_view_job, print_file_page, print_job_page,
+    PageHistory,
+};
+
 #[derive(Debug, Clone, Default)]
 pub struct Globals {
     pub config: Option<PathBuf>,
@@ -36,7 +42,12 @@ pub enum Action {
     Pull {
         source: String,
         manifest: bool,
+        path: Option<String>,
         wait: bool,
+    },
+    Jobs {
+        limit: u32,
+        all: bool,
     },
     Ls {
         query: Option<String>,
@@ -56,6 +67,7 @@ pub enum Action {
     },
     Status {
         id: String,
+        watch: bool,
     },
     Config {
         show: bool,
@@ -70,8 +82,10 @@ pub async fn run(action: Action, globals: Globals) -> Result<i32> {
         Action::Pull {
             source,
             manifest,
+            path,
             wait,
-        } => pull(&globals, &source, manifest, wait).await,
+        } => pull(&globals, &source, manifest, path.as_deref(), wait).await,
+        Action::Jobs { limit, all } => jobs(&globals, limit, all).await,
         Action::Ls { query, limit, all } => ls(&globals, query, limit, all).await,
         Action::Get {
             ids,
@@ -81,8 +95,8 @@ pub async fn run(action: Action, globals: Globals) -> Result<i32> {
             force_lock,
         } => get(&globals, ids, jobs, out, single_stream, force_lock).await,
         Action::Rm { ids, yes } => rm(&globals, ids, yes).await,
-        Action::Status { id } => status(&globals, &id).await,
-        Action::Config { show } => config_command(&globals, show),
+        Action::Status { id, watch } => status(&globals, &id, watch).await,
+        Action::Config { show } => config_command(&globals, show).await,
         Action::Menu => menu(&globals).await,
     }
 }
@@ -103,13 +117,33 @@ fn load_config(globals: &Globals) -> Result<(Config, PathBuf)> {
     Ok((config, path))
 }
 
-async fn ensure_configured(config: &mut Config, path: &Path) -> Result<()> {
+fn temporary_identity(globals: &Globals) -> bool {
+    globals.server.is_some() || globals.username.is_some()
+}
+
+fn save_config(globals: &Globals, config: &Config, path: &Path) -> Result<()> {
+    if temporary_identity(globals) {
+        // Never combine a temporary server with a persistent account, or vice versa.
+        let mut saved = Config::load(path)?;
+        saved.download_dir.clone_from(&config.download_dir);
+        saved.jobs = config.jobs;
+        saved.chunk_mb = config.chunk_mb;
+        saved.save(path)?;
+        println!("已保存下载设置。临时服务器和账号仅本次生效。");
+    } else {
+        config.save(path)?;
+        println!("配置已保存：{}", path.display());
+    }
+    Ok(())
+}
+
+fn ensure_configured(config: &mut Config) -> Result<()> {
     if !ui::is_interactive_terminal() {
         bail!("尚未配置服务器或用户名：请先运行 relay login，或使用 --config 指定配置文件");
     }
     if config.server.trim().is_empty() {
         loop {
-            let server = ui::read_line("服务器 HTTPS 地址", None)?;
+            let server = ui::read_line("服务器地址（如 https://relay.example.org）", None)?;
             match ApiClient::new(&server, None, config.jobs) {
                 Ok(_) => {
                     config.server = server.trim().trim_end_matches('/').to_owned();
@@ -122,6 +156,9 @@ async fn ensure_configured(config: &mut Config, path: &Path) -> Result<()> {
     if config.username.trim().is_empty() {
         config.username = ui::read_line("用户名", None)?;
     }
+    if !config.is_configured() {
+        bail!("用户名不能为空");
+    }
     let default_dir = if config.download_dir.as_os_str().is_empty() {
         config::default_download_dir()
     } else {
@@ -130,23 +167,35 @@ async fn ensure_configured(config: &mut Config, path: &Path) -> Result<()> {
     let dir_text = format!("{}", default_dir.display());
     let dir = ui::read_line("默认下载目录", Some(&dir_text))?;
     config.download_dir = PathBuf::from(dir.trim());
-    config.save(path)?;
-    println!("配置已保存：{}", path.display());
     Ok(())
 }
 
-async fn login_flow(
-    api: &mut ApiClient,
-    config: &mut Config,
-    store: &CredentialStore,
-) -> Result<()> {
-    if !ui::is_interactive_terminal() {
-        bail!("当前不是交互终端，无法隐藏输入密码；请在有终端的会话中运行 relay login");
+async fn authenticate(config: &Config, interactive: bool) -> Result<(ApiClient, bool)> {
+    let store = CredentialStore::new();
+    let token = store.get(&config.server, &config.username);
+    let mut api = ApiClient::new(&config.server, token, config.jobs)?;
+    if api.has_token() {
+        match api.list_files(None, 1, None).await {
+            Ok(_) => return Ok((api, true)),
+            Err(error) if error.is_unauthorized() => {
+                let _ = store.delete(&config.server, &config.username);
+                api.set_token(None);
+                if !interactive {
+                    bail!("会话已过期，请重新运行 relay login（下载断点会保留）");
+                }
+                println!("会话已过期，请重新登录。");
+            }
+            Err(error) => return Err(error).context("验证会话失败"),
+        }
     }
-    if config.username.trim().is_empty() {
-        config.username = ui::read_line("用户名", None)?;
+    if !interactive {
+        bail!("未登录：请先运行 relay login");
     }
-    let password = ui::read_password(&format!("密码（账号：{}）", config.username))?;
+    println!("登录 {} @ {}", config.username, api.server());
+    let password = ui::read_password("密码（留空取消）")?;
+    if password.is_empty() {
+        bail!("已取消登录");
+    }
     let response = api
         .login(&config.username, &password)
         .await
@@ -172,52 +221,37 @@ async fn login_flow(
             "注意：系统凭据库不可用，本次会话只保存在进程内存中。请直接运行 relay 进入菜单，在同一进程内完成下载。"
         );
     }
-    Ok(())
+    Ok((api, persisted))
 }
 
 struct Session {
     config: Config,
     path: PathBuf,
     api: ApiClient,
+    persisted: bool,
 }
 
 impl Session {
     async fn open(globals: &Globals, interactive: bool) -> Result<Self> {
         let (mut config, path) = load_config(globals)?;
-        if !config.is_configured() {
+        let first_setup = !config.is_configured();
+        if first_setup {
             if interactive {
-                ensure_configured(&mut config, &path).await?;
+                ensure_configured(&mut config)?;
             } else {
                 bail!("尚未配置服务器或用户名：请先运行 relay login");
             }
         }
-        let store = CredentialStore::new();
-        let token = store.get(&config.server, &config.username);
-        let mut api = ApiClient::new(&config.server, token.clone(), config.jobs)?;
-        let mut authenticated = token.is_some();
-        if authenticated {
-            match api.list_files(None, 1, None).await {
-                Ok(_) => {}
-                Err(error) if error.is_unauthorized() => {
-                    let _ = store.delete(&config.server, &config.username);
-                    api.set_token(None);
-                    authenticated = false;
-                    if !interactive {
-                        bail!("会话已过期，请重新运行 relay login（下载断点会保留）");
-                    }
-                    println!("会话已过期，请重新登录。");
-                }
-                Err(error) => return Err(anyhow!("{error}")),
-            }
+        let (api, persisted) = authenticate(&config, interactive).await?;
+        if first_setup {
+            save_config(globals, &config, &path)?;
         }
-        if !authenticated {
-            if !interactive {
-                bail!("未登录：请先运行 relay login");
-            }
-            login_flow(&mut api, &mut config, &store).await?;
-            config.save(&path)?;
-        }
-        Ok(Self { config, path, api })
+        Ok(Self {
+            config,
+            path,
+            api,
+            persisted,
+        })
     }
 
     fn download_options(
@@ -243,49 +277,12 @@ impl Session {
 // ---------------------------------------------------------------------------
 
 async fn login(globals: &Globals) -> Result<i32> {
-    let (mut config, path) = load_config(globals)?;
-    let interactive = ui::is_interactive_terminal();
-    if config.server.trim().is_empty() {
-        if !interactive {
-            bail!("配置缺少服务器地址，请先运行 relay login 或编辑配置文件");
-        }
-        loop {
-            let server = ui::read_line("服务器 HTTPS 地址", None)?;
-            match ApiClient::new(&server, None, config.jobs) {
-                Ok(_) => {
-                    config.server = server.trim().trim_end_matches('/').to_owned();
-                    break;
-                }
-                Err(error) => println!("地址不可用：{error:#}"),
-            }
-        }
-    }
-    if config.username.trim().is_empty() && interactive {
-        config.username = ui::read_line("用户名", None)?;
-    }
-    if !config.is_configured() {
-        bail!("请先配置服务器地址和用户名");
-    }
-
-    let store = CredentialStore::new();
-    let token = store.get(&config.server, &config.username);
-    let mut api = ApiClient::new(&config.server, token, config.jobs)?;
-    if api.has_token() {
-        match api.list_files(None, 1, None).await {
-            Ok(_) => {
-                config.save(&path)?;
-                println!("当前会话仍然有效：{} @ {}", config.username, config.server);
-                return Ok(0);
-            }
-            Err(error) if error.is_unauthorized() => {
-                let _ = store.delete(&config.server, &config.username);
-                api.set_token(None);
-            }
-            Err(error) => return Err(anyhow!("{error}")),
-        }
-    }
-    login_flow(&mut api, &mut config, &store).await?;
-    config.save(&path)?;
+    let session = Session::open(globals, ui::is_interactive_terminal()).await?;
+    println!(
+        "当前账号：{} @ {}",
+        session.config.username,
+        session.api.server()
+    );
     Ok(0)
 }
 
@@ -300,14 +297,23 @@ async fn logout(globals: &Globals) -> Result<i32> {
         return Ok(0);
     };
     let api = ApiClient::new(&config.server, Some(token), config.jobs)?;
+    revoke_session(&api, &config, true).await?;
+    Ok(0)
+}
+
+async fn revoke_session(api: &ApiClient, config: &Config, persisted: bool) -> Result<()> {
     match api.logout().await {
         Ok(()) => {}
         Err(error) if error.is_unauthorized() => {}
-        Err(error) => eprintln!("撤销服务端会话失败（本地凭据仍会删除）：{error}"),
+        Err(error) => eprintln!("警告：撤销服务端会话失败，令牌可能仍然有效。{error}"),
     }
-    store.delete(&config.server, &config.username)?;
-    println!("已退出并删除本地凭据");
-    Ok(0)
+    if persisted {
+        CredentialStore::new().delete(&config.server, &config.username)?;
+        println!("已退出并删除本地凭据");
+    } else {
+        println!("已退出本次临时会话。");
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -319,20 +325,19 @@ fn build_url_manifest(source: &str, path_override: Option<&str>) -> Result<Manif
     if !matches!(url.scheme(), "http" | "https") {
         bail!("只接受 http/https URL");
     }
-    let segment = url
-        .path_segments()
-        .and_then(|mut segments| segments.next_back())
-        .unwrap_or("");
-    let decoded = percent_encoding::percent_decode_str(segment)
-        .decode_utf8()
-        .context("URL 中的文件名不是合法 UTF-8，请使用 --path 指定")?
-        .into_owned();
-    let path = path_override
-        .map(str::to_owned)
-        .unwrap_or_else(|| decoded.clone());
-    if path.is_empty() {
-        bail!("无法从 URL 推断文件名，请使用 --path 指定相对路径");
-    }
+    let path = if let Some(path) = path_override {
+        path.to_owned()
+    } else {
+        let segment = url
+            .path_segments()
+            .and_then(|mut segments| segments.next_back())
+            .filter(|name| !name.is_empty())
+            .context("无法从 URL 推断文件名，请使用 --path 指定相对路径")?;
+        percent_encoding::percent_decode_str(segment)
+            .decode_utf8()
+            .context("URL 中的文件名不是合法 UTF-8，请使用 --path 指定")?
+            .into_owned()
+    };
     let manifest = Manifest {
         files: vec![FileSpec {
             path,
@@ -504,12 +509,28 @@ async fn track_job(
     Ok(status)
 }
 
-async fn wait_job_ready(api: &ApiClient, job_id: &str) -> Result<JobStatusResponse> {
+async fn watch_job(api: &ApiClient, job_id: &str) -> Result<JobStatusResponse> {
     let status = read_job_status(api, job_id).await?;
     let bar = fetch_progress_bar();
     let result = track_job(api, status, &bar).await;
     bar.finish_and_clear();
-    let status = result?;
+    result
+}
+
+async fn show_status(api: &ApiClient, id: &str, watch: bool) -> Result<i32> {
+    let status = if watch {
+        watch_job(api, id).await?
+    } else {
+        read_job_status(api, id).await?
+    };
+    print_job_details(&status);
+    Ok(i32::from(
+        watch && matches!(status.status, JobState::Failed | JobState::Removed),
+    ))
+}
+
+async fn wait_job_ready(api: &ApiClient, job_id: &str) -> Result<JobStatusResponse> {
+    let status = watch_job(api, job_id).await?;
     match status.status {
         JobState::Ready | JobState::Partial => Ok(status),
         JobState::Removed => bail!("任务的全部文件已被删除，无法下载"),
@@ -520,9 +541,24 @@ async fn wait_job_ready(api: &ApiClient, job_id: &str) -> Result<JobStatusRespon
     }
 }
 
-async fn pull(globals: &Globals, source: &str, is_manifest: bool, wait: bool) -> Result<i32> {
+async fn pull(
+    globals: &Globals,
+    source: &str,
+    is_manifest: bool,
+    path: Option<&str>,
+    wait: bool,
+) -> Result<i32> {
+    let manifest = match (is_manifest, path) {
+        (true, Some(_)) => bail!("--manifest 和 --path 不能同时使用"),
+        (false, Some(_)) => build_url_manifest(source, path)?,
+        (_, None) => build_manifest(source, is_manifest)?,
+    };
     let session = Session::open(globals, ui::is_interactive_terminal()).await?;
-    let manifest = build_manifest(source, is_manifest)?;
+    submit_pull(&session.api, &manifest, wait).await?;
+    Ok(0)
+}
+
+async fn submit_pull(api: &ApiClient, manifest: &Manifest, wait: bool) -> Result<()> {
     println!("清单包含 {} 个文件：", manifest.files.len());
     for file in manifest.files.iter().take(10) {
         println!("  {}", file.path);
@@ -532,7 +568,7 @@ async fn pull(globals: &Globals, source: &str, is_manifest: bool, wait: bool) ->
     }
 
     let key = random_key();
-    let created = submit_with_retry(&session.api, &manifest, &key).await?;
+    let created = submit_with_retry(api, manifest, &key).await?;
     println!(
         "任务已提交：{}（状态：{}）",
         created.job_id,
@@ -540,25 +576,62 @@ async fn pull(globals: &Globals, source: &str, is_manifest: bool, wait: bool) ->
     );
 
     if wait {
-        let status = wait_job_ready(&session.api, &created.job_id).await?;
+        let status = wait_job_ready(api, &created.job_id).await?;
+        if status.status == JobState::Partial {
+            bail!("部分文件已删除，请运行 relay ls 查看剩余文件");
+        }
         println!(
             "服务端取件完成：{} 个文件，{}",
             status.files.len(),
             format_size(status.bytes_total.unwrap_or(status.bytes_done))
         );
-        if status.status == JobState::Ready && ui::confirm("现在开始下载？", true)? {
-            let options = session.download_options(None, None, false, false)?;
-            let summary = download_job(&session.api, &created.job_id, &options).await?;
-            return finish_downloads(&summary);
-        }
     } else {
-        println!(
-            "运行 relay get {} 开始下载；可随时中断，再次执行会续传。",
-            created.job_id
-        );
+        println!("跟踪取件进度请运行 relay status {} --watch", created.job_id);
     }
+    println!("下载到本机请运行 relay get {}", created.job_id);
+    Ok(())
+}
+
+async fn jobs(globals: &Globals, limit: u32, all: bool) -> Result<i32> {
+    let session = Session::open(globals, ui::is_interactive_terminal()).await?;
+    println!(
+        "服务器：{}  账号：{}",
+        session.api.server(),
+        session.config.username
+    );
+    list_job_pages(&session.api, limit, all).await?;
     Ok(0)
 }
+
+async fn list_job_pages(api: &ApiClient, limit: u32, all: bool) -> Result<()> {
+    let mut pages = PageHistory::default();
+    let mut count = 0;
+    loop {
+        let page = fetch_job_page(api, pages.cursor(), limit).await?;
+        if !page.jobs.is_empty() {
+            print_job_page(&page.jobs, false);
+            count += page.jobs.len();
+        }
+        if !all {
+            if page.next_cursor.is_some() {
+                println!("还有更多任务，运行 relay jobs --all 查看全部。");
+            }
+            break;
+        }
+        if !pages.advance(page.next_cursor)? {
+            break;
+        }
+    }
+    if count == 0 {
+        println!("当前账号暂无任务。");
+    } else {
+        println!("已列出 {count} 个任务。");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod cli_tests;
 
 // ---------------------------------------------------------------------------
 // ls
@@ -571,42 +644,34 @@ async fn ls(globals: &Globals, query: Option<String>, limit: u32, all: bool) -> 
         session.api.server(),
         session.config.username
     );
-    let limit = limit.clamp(1, 200);
-    let mut cursor: Option<String> = None;
-    let mut rows: Vec<Vec<String>> = Vec::new();
-    let mut pages = 0;
+    let mut pages = PageHistory::default();
+    let mut count = 0;
     loop {
-        pages += 1;
         let page = session
             .api
-            .list_files(cursor.as_deref(), limit, query.as_deref())
+            .list_files(pages.cursor(), limit, query.as_deref())
             .await
-            .map_err(|error| anyhow!("{error}"))?;
-        for file in &page.files {
-            rows.push(vec![
-                file.file_id.clone(),
-                file.job_id.clone(),
-                file.path.clone(),
-                format_size(file.size),
-                format!("{}", file.cached_at.format("%Y-%m-%d %H:%M")),
-            ]);
+            .context("无法加载远端文件")?;
+        count += page.files.len();
+        if !page.files.is_empty() {
+            print_file_page(&page.files, false);
         }
-        if !all || pages >= 100 {
+        if !all && page.next_cursor.is_some() {
+            println!("已显示前 {count} 个文件，添加 --all 可查看全部。");
+            return Ok(0);
+        }
+        if !pages.advance(page.next_cursor)? {
             break;
         }
-        match page.next_cursor {
-            Some(next) => cursor = Some(next),
-            None => break,
-        }
     }
-    if rows.is_empty() {
-        println!("（没有已发布的文件）");
+    if count == 0 {
+        if query.is_some() {
+            println!("没有匹配的文件。运行 relay ls 查看全部远端文件。");
+        } else {
+            println!("暂无可下载的远端文件。运行 relay jobs 查看取件状态。");
+        }
     } else {
-        ui::print_table(
-            &["文件 ID", "任务 ID", "相对路径", "大小", "缓存时间 (UTC)"],
-            &rows,
-        );
-        println!("共 {} 个文件", rows.len());
+        println!("共 {count} 个文件");
     }
     Ok(0)
 }
@@ -651,11 +716,11 @@ async fn download_single_file(
 }
 
 async fn list_remaining_files(api: &ApiClient, job_id: &str) -> Result<Vec<String>> {
-    let mut cursor: Option<String> = None;
+    let mut pages = PageHistory::default();
     let mut ids = Vec::new();
-    for _ in 0..20 {
+    loop {
         let page = api
-            .list_files(cursor.as_deref(), 200, None)
+            .list_files(pages.cursor(), 200, None)
             .await
             .map_err(|error| anyhow!("{error}"))?;
         for file in page.files {
@@ -663,9 +728,8 @@ async fn list_remaining_files(api: &ApiClient, job_id: &str) -> Result<Vec<Strin
                 ids.push(file.file_id);
             }
         }
-        match page.next_cursor {
-            Some(next) => cursor = Some(next),
-            None => break,
+        if !pages.advance(page.next_cursor)? {
+            break;
         }
     }
     Ok(ids)
@@ -751,7 +815,7 @@ fn finish_downloads(summary: &DownloadSummary) -> Result<i32> {
         Ok(0)
     } else {
         eprintln!(
-            "有 {} 个文件未完成；本地断点已保留，重新执行同一命令可继续。",
+            "有 {} 项未完成。处理上方错误后，在同一目录重试可复用已有下载进度。",
             summary.failures.len()
         );
         Ok(1)
@@ -769,6 +833,12 @@ async fn get(
     if ids.is_empty() {
         bail!("请至少指定一个任务 ID（j_…）或文件 ID（f_…）");
     }
+    if let Some(id) = ids
+        .iter()
+        .find(|id| parse_file_id(id).is_none() && parse_job_id(id).is_none())
+    {
+        bail!("无法识别的 ID {id}。运行 relay jobs 查任务 ID，或 relay ls 查文件 ID。");
+    }
     let session = Session::open(globals, ui::is_interactive_terminal()).await?;
     let options = session.download_options(out.as_deref(), jobs, single_stream, force_lock)?;
     println!(
@@ -778,28 +848,21 @@ async fn get(
         format_size(options.chunk_size)
     );
     let mut all = DownloadSummary::default();
-    let mut exit_code = 0;
     for id in &ids {
         let result = if parse_file_id(id).is_some() {
             download_single_file(&session.api, id, &options).await
-        } else if parse_job_id(id).is_some() {
-            download_job(&session.api, id, &options).await
         } else {
-            Err(anyhow!("无法识别的 ID：{id}（应以 f_ 或 j_ 开头）"))
+            download_job(&session.api, id, &options).await
         };
         match result {
             Ok(part) => {
                 all.files.extend(part.files);
                 all.failures.extend(part.failures);
             }
-            Err(error) => {
-                eprintln!("错误：{error:#}");
-                exit_code = 1;
-            }
+            Err(error) => all.failures.push((id.clone(), format!("{error:#}"))),
         }
     }
-    let summary_code = finish_downloads(&all)?;
-    Ok(exit_code.max(summary_code))
+    finish_downloads(&all)
 }
 
 // ---------------------------------------------------------------------------
@@ -847,15 +910,27 @@ async fn rm(globals: &Globals, ids: Vec<String>, yes: bool) -> Result<i32> {
     if ids.is_empty() {
         bail!("请指定文件 ID（f_…）或单个失败任务 ID（j_…）");
     }
+    let single_job = ids.len() == 1 && parse_job_id(&ids[0]).is_some();
+    if !single_job && ids.iter().any(|id| parse_file_id(id).is_none()) {
+        bail!("请指定一个或多个文件 ID（f_…），或单独指定一个失败任务 ID（j_…）。");
+    }
+    if !yes && !ui::is_interactive_terminal() {
+        bail!("非交互终端删除必须同时加 --yes");
+    }
     let session = Session::open(globals, ui::is_interactive_terminal()).await?;
-    if ids.len() == 1 && parse_job_id(&ids[0]).is_some() {
+    if single_job {
         remove_job_record(&session, &ids[0], yes).await?;
         return Ok(0);
     }
+    remove_files(&session, &ids, yes).await
+}
+
+async fn remove_files(session: &Session, ids: &[String], yes: bool) -> Result<i32> {
     let mut selected = Vec::new();
-    for id in &ids {
-        if parse_file_id(id).is_none() {
-            bail!("批量删除只支持文件 ID（f_…），请单独指定一个任务 ID 清理记录（收到 {id}）");
+    let mut seen = std::collections::HashSet::new();
+    for id in ids {
+        if !seen.insert(parse_file_id(id).context("无效文件 ID")?) {
+            continue;
         }
         match session.api.file_meta(id).await {
             Ok(meta) => selected.push(meta),
@@ -889,9 +964,12 @@ async fn rm(globals: &Globals, ids: Vec<String>, yes: bool) -> Result<i32> {
                 .filter(|meta| &meta.job_id == job_id)
                 .count();
             println!(
-                "任务 {job_id}：共 {file_count} 个文件（逻辑大小 {}），本次选中 {selected_count} 个",
+                "任务 {job_id} 共 {file_count} 个文件（{}），选中 {selected_count} 个。",
                 format_size(logical_size)
             );
+            if selected_count == file_count {
+                println!("删除后，任务 {job_id} 将自动移出列表。");
+            }
         }
     }
     let total: u64 = selected.iter().map(|meta| meta.size).sum();
@@ -934,14 +1012,12 @@ async fn rm(globals: &Globals, ids: Vec<String>, yes: bool) -> Result<i32> {
 // status
 // ---------------------------------------------------------------------------
 
-async fn status(globals: &Globals, id: &str) -> Result<i32> {
+async fn status(globals: &Globals, id: &str, watch: bool) -> Result<i32> {
     if parse_job_id(id).is_none() {
-        bail!("请提供任务 ID（j_…）");
+        bail!("请提供任务 ID（j_…），运行 relay jobs 可查看任务列表。");
     }
     let session = Session::open(globals, ui::is_interactive_terminal()).await?;
-    let status = read_job_status(&session.api, id).await?;
-    print_job_details(&status);
-    Ok(0)
+    show_status(&session.api, id, watch).await
 }
 
 fn print_job_details(status: &JobStatusResponse) {
@@ -985,8 +1061,8 @@ fn print_job_details(status: &JobStatusResponse) {
 // config
 // ---------------------------------------------------------------------------
 
-fn config_command(globals: &Globals, show: bool) -> Result<i32> {
-    let (mut config, path) = load_config(globals)?;
+async fn config_command(globals: &Globals, show: bool) -> Result<i32> {
+    let (config, path) = load_config(globals)?;
     println!("配置文件：{}", path.display());
     let interactive = ui::is_interactive_terminal() && !show;
     if !interactive {
@@ -998,31 +1074,90 @@ fn config_command(globals: &Globals, show: bool) -> Result<i32> {
         return Ok(0);
     }
 
-    let server = ui::read_line("服务器地址", Some(&config.server))?;
-    config.store_server(&server);
-    let username = ui::read_line("用户名", Some(&config.username))?;
-    config.username = username.trim().to_owned();
-    let dir_text = format!("{}", config.download_dir.display());
-    let dir = ui::read_line("默认下载目录", Some(&dir_text))?;
-    config.download_dir = PathBuf::from(dir.trim());
-    let jobs_text = ui::read_line("并发数", Some(&format!("{}", config.jobs)))?;
-    config.jobs = jobs_text.trim().parse().context("并发数必须是整数")?;
-    let chunk_text = ui::read_line("分段大小 (MB)", Some(&format!("{}", config.chunk_mb)))?;
-    config.chunk_mb = chunk_text.trim().parse().context("分段大小必须是整数")?;
-    if !config.server.is_empty() {
-        ApiClient::new(&config.server, None, config.jobs)?;
-    }
-    config.validate()?;
-    config.save(&path)?;
-    println!("配置已保存：{}", path.display());
-    println!("提示：更改服务器或用户名后，需要重新运行 relay login。");
+    edit_config(globals, &config, &path, None).await?;
     Ok(0)
 }
 
-impl Config {
-    fn store_server(&mut self, server: &str) {
-        self.server = server.trim().trim_end_matches('/').to_owned();
+fn read_settings(current: &Config) -> Result<Option<Config>> {
+    println!("回车沿用当前值，输入 /cancel 取消本次修改。");
+    let mut values = [
+        ("服务器地址", current.server.clone()),
+        ("用户名", current.username.clone()),
+        ("默认下载目录", current.download_dir.display().to_string()),
+        ("并发数", current.jobs.to_string()),
+        ("分段大小 (MB)", current.chunk_mb.to_string()),
+    ];
+    for (label, value) in &mut values {
+        *value = ui::read_line(label, Some(value))?;
+        if value == "/cancel" {
+            return Ok(None);
+        }
     }
+    let [(_, server), (_, username), (_, dir), (_, jobs), (_, chunk)] = values;
+    let draft = Config {
+        server: server.trim_end_matches('/').to_owned(),
+        username,
+        download_dir: PathBuf::from(dir),
+        jobs: jobs.parse().context("并发数必须是整数")?,
+        chunk_mb: chunk.parse().context("分段大小必须是整数")?,
+    };
+    draft.validate()?;
+    if !draft.is_configured() {
+        bail!("服务器地址和用户名不能为空");
+    }
+    if !ui::confirm("确认应用设置？切换账号或服务器需验证登录。", false)? {
+        return Ok(None);
+    }
+    Ok(Some(draft))
+}
+
+async fn edit_config(
+    globals: &Globals,
+    current: &Config,
+    path: &Path,
+    session: Option<&mut Session>,
+) -> Result<()> {
+    if temporary_identity(globals) {
+        println!("本次使用了命令行指定的身份，仅下载设置会写入配置文件。");
+    }
+    let Some(draft) = read_settings(current)? else {
+        println!("已取消，设置未变更。");
+        return Ok(());
+    };
+    apply_settings(
+        globals,
+        path,
+        current,
+        &draft,
+        session,
+        authenticate(&draft, true),
+    )
+    .await
+}
+
+// Keep the old connection and settings together until both operations succeed.
+async fn apply_settings(
+    globals: &Globals,
+    path: &Path,
+    current: &Config,
+    draft: &Config,
+    session: Option<&mut Session>,
+    verify: impl std::future::Future<Output = Result<(ApiClient, bool)>>,
+) -> Result<()> {
+    let connection = if current.server != draft.server || current.username != draft.username {
+        Some(verify.await?)
+    } else {
+        None
+    };
+    save_config(globals, draft, path)?;
+    if let Some(session) = session {
+        if let Some((api, persisted)) = connection {
+            session.api = api;
+            session.persisted = persisted;
+        }
+        session.config.clone_from(draft);
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1033,387 +1168,93 @@ async fn menu(globals: &Globals) -> Result<i32> {
     if !ui::is_interactive_terminal() {
         bail!("当前不是交互终端；请使用 relay --help 查看短命令");
     }
-    let (mut config, path) = load_config(globals)?;
-    if !config.is_configured() {
-        ensure_configured(&mut config, &path).await?;
-    }
     let session = Session::open(globals, true).await?;
-    menu_loop(session).await
+    menu_loop(session, globals).await
 }
 
-async fn menu_loop(mut session: Session) -> Result<i32> {
+async fn menu_loop(mut session: Session, globals: &Globals) -> Result<i32> {
     loop {
-        println!();
+        println!("\nRelay Downloader");
         println!(
-            "Relay Downloader — {}（{}）",
-            session.api.server(),
-            session.config.username
+            "当前账号：{} @ {}",
+            session.config.username,
+            session.api.server()
+        );
+        if temporary_identity(globals) {
+            println!("临时身份仅本次生效。");
+        }
+        println!(
+            "默认下载目录：{}\n",
+            config::absolute_download_dir(&session.config, None)?.display()
         );
         println!("1) 新建下载");
         println!("2) 浏览远端文件");
         println!("3) 查看任务");
         println!("4) 设置");
-        println!("0) 退出");
+        println!("5) 注销并退出");
+        println!("?) 快捷命令");
+        if session.persisted {
+            println!("0) 退出（保留会话）");
+        } else {
+            println!("0) 退出（未保存凭据，下次需重新登录）");
+        }
         let choice = ui::read_line("请选择", Some("0"))?;
-        match choice.trim() {
-            "1" => {
-                if let Err(error) = menu_new_download(&session).await {
-                    eprintln!("错误：{error:#}");
-                }
-            }
-            "2" => {
-                if let Err(error) = menu_browse(&session).await {
-                    eprintln!("错误：{error:#}");
-                }
-            }
-            "3" => {
-                if let Err(error) = menu_view_job(&session).await {
-                    eprintln!("错误：{error:#}");
-                }
-            }
+        let result = match choice.trim() {
+            "1" => menu_new_download(&session).await,
+            "2" => menu_browse(&session).await,
+            "3" => menu_view_job(&session).await,
             "4" => {
-                let mut config = session.config.clone();
-                if let Err(error) = edit_config(&mut config, &session.path) {
-                    eprintln!("错误：{error:#}");
-                } else {
-                    session.config = config;
+                let current = session.config.clone();
+                let path = session.path.clone();
+                edit_config(globals, &current, &path, Some(&mut session))
+                    .await
+                    .context("未应用设置，继续使用原会话")
+            }
+            "5" | "logout" => {
+                if !ui::confirm("确认注销并退出？下次需登录。", false)? {
+                    continue;
                 }
+                revoke_session(&session.api, &session.config, session.persisted).await?;
+                return Ok(0);
+            }
+            "?" | "help" => {
+                print_shortcuts();
+                continue;
             }
             "0" | "q" | "quit" => {
                 println!("再见。");
                 return Ok(0);
             }
-            _ => println!("无效选项。"),
-        }
-    }
-}
-
-fn edit_config(config: &mut Config, path: &Path) -> Result<()> {
-    let server = ui::read_line("服务器地址", Some(&config.server))?;
-    config.store_server(&server);
-    let username = ui::read_line("用户名", Some(&config.username))?;
-    config.username = username.trim().to_owned();
-    let dir_text = format!("{}", config.download_dir.display());
-    let dir = ui::read_line("默认下载目录", Some(&dir_text))?;
-    config.download_dir = PathBuf::from(dir.trim());
-    let jobs_text = ui::read_line("并发数", Some(&format!("{}", config.jobs)))?;
-    config.jobs = jobs_text.trim().parse().context("并发数必须是整数")?;
-    let chunk_text = ui::read_line("分段大小 (MB)", Some(&format!("{}", config.chunk_mb)))?;
-    config.chunk_mb = chunk_text.trim().parse().context("分段大小必须是整数")?;
-    if !config.server.is_empty() {
-        ApiClient::new(&config.server, None, config.jobs)?;
-    }
-    config.validate()?;
-    config.save(path)?;
-    println!("配置已保存：{}", path.display());
-    Ok(())
-}
-
-async fn menu_new_download(session: &Session) -> Result<()> {
-    let source = ui::read_line("输入模型 URL，或本地 JSON 清单文件路径", None)?;
-    let is_manifest = !(source.starts_with("http://") || source.starts_with("https://"));
-    let manifest = build_manifest(&source, is_manifest)?;
-    println!("清单包含 {} 个文件。", manifest.files.len());
-    let created = submit_with_retry(&session.api, &manifest, &random_key()).await?;
-    println!("任务已提交：{}", created.job_id);
-    if ui::confirm("现在等待服务端取件完成？", true)? {
-        let status = wait_job_ready(&session.api, &created.job_id).await?;
-        println!(
-            "服务端取件完成：{} 个文件，{}",
-            status.files.len(),
-            format_size(status.bytes_total.unwrap_or(status.bytes_done))
-        );
-        if status.status == JobState::Ready && ui::confirm("现在开始下载？", true)? {
-            let options = session.download_options(None, None, false, false)?;
-            let summary = download_job(&session.api, &created.job_id, &options).await?;
-            finish_downloads(&summary)?;
-        }
-    }
-    Ok(())
-}
-
-async fn menu_browse(session: &Session) -> Result<()> {
-    let filter = ui::read_line("按名称筛选（留空显示全部）", Some(""))?;
-    let query = if filter.trim().is_empty() {
-        None
-    } else {
-        Some(filter.trim().to_owned())
-    };
-    let page = session
-        .api
-        .list_files(None, 50, query.as_deref())
-        .await
-        .map_err(|error| anyhow!("{error}"))?;
-    if page.files.is_empty() {
-        println!("（没有匹配的远端文件）");
-        return Ok(());
-    }
-    let mut rows = Vec::new();
-    for (index, file) in page.files.iter().enumerate() {
-        rows.push(vec![
-            format!("{}", index + 1),
-            file.file_id.clone(),
-            file.job_id.clone(),
-            ui::truncate(&file.path, 48),
-            format_size(file.size),
-            format!("{}", file.cached_at.format("%Y-%m-%d %H:%M")),
-        ]);
-    }
-    ui::print_table(
-        &[
-            "序号",
-            "文件 ID",
-            "任务 ID",
-            "相对路径",
-            "大小",
-            "缓存时间 (UTC)",
-        ],
-        &rows,
-    );
-    let choice = ui::read_line("输入序号进行操作（0 返回）", Some("0"))?;
-    let index: usize = match choice.trim().parse() {
-        Ok(value) => value,
-        Err(_) => {
-            println!("无效序号。");
-            return Ok(());
-        }
-    };
-    if index == 0 {
-        return Ok(());
-    }
-    let Some(file) = page.files.get(index - 1) else {
-        println!("序号超出范围。");
-        return Ok(());
-    };
-    println!("已选择：{}（{}）", file.path, file.file_id);
-
-    let action = ui::read_line("1) 下载  2) 删除  0) 返回", Some("0"))?;
-    match action.trim() {
-        "1" => {
-            let options = session.download_options(None, None, false, false)?;
-            let summary = download_single_file(&session.api, &file.file_id, &options).await?;
-            finish_downloads(&summary)?;
-        }
-        "2" => {
-            if !ui::confirm(
-                &format!("确认删除远端文件记录 {}？本地副本不会被删除。", file.path),
-                false,
-            )? {
-                println!("已取消。");
-                return Ok(());
-            }
-            session
-                .api
-                .delete_file(&file.file_id)
-                .await
-                .map_err(|error| anyhow!("{error}"))?;
-            println!("已删除 {}", file.file_id);
-        }
-        _ => {}
-    }
-    Ok(())
-}
-
-const JOBS_PER_PAGE: u32 = 15;
-
-#[derive(Debug, PartialEq, Eq)]
-enum JobChoice<'a> {
-    Details(&'a str),
-    Delete(&'a str),
-}
-
-fn job_choice<'a>(choice: &str, jobs: &'a [JobListItem]) -> Option<JobChoice<'a>> {
-    let delete = choice.strip_prefix(['d', 'D']);
-    let number = delete.unwrap_or(choice).trim().parse::<usize>().ok()?;
-    let id = &jobs.get(number.checked_sub(1)?)?.job_id;
-    Some(if delete.is_some() {
-        JobChoice::Delete(id)
-    } else {
-        JobChoice::Details(id)
-    })
-}
-
-fn job_list_rows(jobs: &[JobListItem]) -> Vec<Vec<String>> {
-    jobs.iter()
-        .enumerate()
-        .map(|(index, job)| {
-            let mut name = ui::truncate(job.first_path.as_deref().unwrap_or("（无文件）"), 48);
-            if job.file_count > 1 {
-                name.push_str(&format!("（共 {} 个）", job.file_count));
-            }
-            vec![
-                (index + 1).to_string(),
-                job.job_id.clone(),
-                name,
-                job_state_label(job.status).to_owned(),
-                format_job_bytes(job.bytes_done, job.bytes_total),
-            ]
-        })
-        .collect()
-}
-
-async fn menu_view_job(session: &Session) -> Result<()> {
-    let mut cursors: Vec<Option<String>> = vec![None];
-    loop {
-        let page = match session
-            .api
-            .list_jobs(cursors.last().and_then(Option::as_deref), JOBS_PER_PAGE)
-            .await
-        {
-            Ok(page) => page,
-            Err(error)
-                if matches!(
-                    error.status,
-                    Some(StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED)
-                ) =>
-            {
-                bail!("当前服务器不支持任务列表，请升级服务端；已知任务 ID 时仍可运行 relay status <任务 ID>");
-            }
-            Err(error) => return Err(error).context("无法加载任务列表"),
-        };
-        if page.jobs.is_empty() {
-            if cursors.len() > 1 {
-                cursors.pop();
+            _ => {
+                println!("无效选项，请输入 0 至 5 或 ?。");
                 continue;
             }
-            println!("当前账号暂无任务。可在主菜单选择「新建下载」。");
-            return Ok(());
-        }
-        println!("\n任务列表 · 第 {} 页（最新在前）", cursors.len());
-        ui::print_table(
-            &["序号", "任务 ID", "文件", "状态", "服务端取件进度"],
-            &job_list_rows(&page.jobs),
-        );
-        let mut prompt = String::from("输入序号查看详情");
-        if page
-            .jobs
-            .iter()
-            .any(|job| matches!(job.status, JobState::Failed | JobState::Removed))
-        {
-            prompt.push_str(" / d 序号 删除记录");
-        }
-        if cursors.len() > 1 {
-            prompt.push_str(" / p 上一页");
-        }
-        if page.next_cursor.is_some() {
-            prompt.push_str(" / n 下一页");
-        }
-        prompt.push_str(" / r 刷新 / 0 返回主菜单");
-        loop {
-            let choice = ui::read_line(&prompt, Some("0"))?;
-            match choice.to_ascii_lowercase().as_str() {
-                "0" => return Ok(()),
-                "r" => {
-                    cursors.truncate(1);
-                    break;
-                }
-                "p" if cursors.len() > 1 => {
-                    cursors.pop();
-                    break;
-                }
-                "n" if page.next_cursor.is_some() => {
-                    cursors.push(page.next_cursor);
-                    break;
-                }
-                _ => {
-                    let result = match job_choice(&choice, &page.jobs) {
-                        Some(JobChoice::Delete(id)) => remove_job_record(session, id, false).await,
-                        Some(JobChoice::Details(id)) => menu_job_details(session, id).await,
-                        None => {
-                            println!("无效选项，请输入本页显示的序号或操作。");
-                            continue;
-                        }
-                    };
-                    if let Err(error) = result {
-                        eprintln!("错误：{error:#}");
-                    }
-                    break;
-                }
-            }
+        };
+        if let Err(error) = result {
+            eprintln!("错误：{error:#}");
         }
     }
 }
 
-async fn menu_job_details(session: &Session, id: &str) -> Result<()> {
-    let mut status = read_job_status(&session.api, id).await?;
-    println!();
-    print_job_details(&status);
-    if !status.status.is_terminal() {
-        println!("正在实时跟踪服务端取件。按回车返回列表，服务器上的任务会继续运行。");
-        let bar = fetch_progress_bar();
-        // Keep the same line read if the job finishes first; don't leave a
-        // background stdin reader to consume the next menu response.
-        let mut back = tokio::task::spawn_blocking(ui::wait_for_enter);
-        let result = tokio::select! {
-            biased;
-            input = &mut back => {
-                bar.finish_and_clear();
-                input??;
-                return Ok(());
-            }
-            result = track_job(&session.api, status, &bar) => result,
-        };
-        bar.finish_and_clear();
-        let finished = match result {
-            Ok(final_status) => {
-                println!();
-                print_job_details(&final_status);
-                Some(final_status)
-            }
-            Err(error) => {
-                eprintln!("实时跟踪中断：{error:#}");
-                None
-            }
-        };
-        if finished
-            .as_ref()
-            .is_some_and(|job| job.status == JobState::Ready)
-        {
-            println!("服务端取件完成。按回车继续选择是否下载到本机。");
-        } else {
-            println!("按回车返回任务列表。");
-        }
-        back.await??;
-        match finished {
-            Some(job) if job.status == JobState::Ready => status = job,
-            _ => return Ok(()),
-        }
-    }
-    if status.status == JobState::Ready {
-        let options = session.download_options(None, None, false, false)?;
-        if ui::confirm(&format!("下载到本机 {}？", options.dir.display()), false)? {
-            let summary = download_job(&session.api, id, &options).await?;
-            finish_downloads(&summary)?;
-        }
-    } else {
-        println!("按回车返回任务列表。");
-        ui::wait_for_enter()?;
-    }
-    Ok(())
+fn print_shortcuts() {
+    println!("\n列表操作");
+    println!("  序号 查看详情    g 序号 下载    d 序号 删除    s 筛选文件");
+    println!("  p 上一页    n 下一页    h 首页    r 刷新当前页    0 返回");
+    println!("\n终端命令（将示例 ID 换成实际值）");
+    println!("  relay pull <URL> [--wait]    提交下载，可等待取件完成");
+    println!("  relay jobs [--all]           查看任务");
+    println!("  relay status j_1 --watch     跟踪任务进度");
+    println!("  relay ls [关键词] [--all]    浏览远端文件");
+    println!("  relay get j_1 或 relay get f_1    下载任务或单个文件");
+    println!("  relay rm f_1 或 relay rm j_1      删除远端文件或失败任务记录");
 }
+
+#[cfg(test)]
+mod session_tests;
 
 #[cfg(test)]
 mod job_view_tests {
     use super::*;
-
-    #[test]
-    fn delete_uses_the_displayed_row_and_requires_an_explicit_prefix() {
-        let page = ["j_5", "j_4"].map(|id| JobListItem {
-            job_id: id.into(),
-            status: JobState::Failed,
-            first_path: None,
-            file_count: 1,
-            bytes_done: 0,
-            bytes_total: None,
-            created_at: chrono::Utc::now(),
-        });
-        assert_eq!(job_choice("2", &page), Some(JobChoice::Details("j_4")));
-        assert_eq!(job_choice("d 2", &page), Some(JobChoice::Delete("j_4")));
-        assert_eq!(job_choice("D1", &page), Some(JobChoice::Delete("j_5")));
-        for invalid in ["d", "d 0", "d 3", "d 1 2", "d j_4"] {
-            assert_eq!(job_choice(invalid, &page), None);
-        }
-    }
 
     #[test]
     fn fetch_speed_counts_only_bytes_transferred_since_sampling() {

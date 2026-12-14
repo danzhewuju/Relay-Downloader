@@ -1295,6 +1295,7 @@ dependencies = [
  "bytes",
  "chrono",
  "clap",
+ "console",
  "dirs",
  "futures-util",
  "hex",
