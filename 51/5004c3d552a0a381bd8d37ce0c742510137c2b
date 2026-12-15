@@ -1,0 +1,55 @@
+README.md
+  s_bef18bd0b6613e::t_75b33bcbbe81ab 174-181
+doc/reference.md
+  s_bef18bd0b6613e::t_3d85707b676450 148-150
+  s_bef18bd0b6613e::t_75b33bcbbe81ab 92,146-147
+crates/relay-server/src/fetch.rs
+  s_bef18bd0b6613e::t_5f34788a70b282 4-5,12,37,62,216-217,219,221,228-230,235,239,241-242,245-255,260-264,271,273,311-312,413-421,426-437,441-449,455,475,483
+  s_bef18bd0b6613e::t_6342e5ee51b58b 298
+  s_bef18bd0b6613e::t_e255445d068c6b 222-227,422-425,450-452
+crates/relay-server/tests/startup.rs
+  s_bef18bd0b6613e::t_72a2f3727df9f3 9-20,26-31
+  s_bef18bd0b6613e::t_8d16002f08ef06 21-25
+.env.example
+  s_bef18bd0b6613e::t_75b33bcbbe81ab 10-11
+crates/relay-server/tests/source_ranges.rs
+  s_bef18bd0b6613e::t_6342e5ee51b58b 179-182,186-187,192,198-201,204-213,219-230,242-246
+  s_bef18bd0b6613e::t_8af6cbacd6ee0f 25-26,116,168,202-203,234,251,289,324
+  s_bef18bd0b6613e::t_5026a9335443a2 1-24,27-47,58-68,72-106,110-115,117-135,139-150,161-167,174-178,193-197,247-250,252-259,269-276,284-288,290-302,319-323,325-334,342-343
+  s_bef18bd0b6613e::t_eb0abbd05cdf80 169-173,188-191,214-218,231-233,235-241
+  s_bef18bd0b6613e::t_8d16002f08ef06 48-57,69-71,107-109,136-138,151-160,183-185,260-268,277-283,303-318,335-341
+crates/relay-server/src/fetch/ranges.rs
+  s_bef18bd0b6613e::t_eb0abbd05cdf80 38-40
+  s_bef18bd0b6613e::t_8af6cbacd6ee0f 237-244,250-261
+  s_bef18bd0b6613e::t_e255445d068c6b 8-10,26-31,36-37,41,48-51,75-80,107-110,124-128,132-135,144-148,154-158,171-173,182-186,222-224,230-235
+  s_bef18bd0b6613e::t_21a988d6957e68 245-249
+  s_bef18bd0b6613e::t_23b0e8316d05cf 1-2,5-7,11-16,19-24,32,34-35,43-47,53-62,73-74,81-84,86-92,94-106,111-123,129-131,136-143,149-153,170,181,188-221,225-229,236
+  s_bef18bd0b6613e::t_827e998dad35c1 3-4,17-18,63-67,69-71,159-169,174-180,187
+  s_bef18bd0b6613e::t_6342e5ee51b58b 25,33,42,52,68,72,85,93
+crates/relay-server/src/config.rs
+  s_bef18bd0b6613e::t_e255445d068c6b 52-55
+  s_bef18bd0b6613e::t_e231cc262ba775 8-9,26-27,56-58,81,200
+deploy/server.env.example
+  s_bef18bd0b6613e::t_75b33bcbbe81ab 28-29
+scripts/deploy-linux.sh
+  s_bef18bd0b6613e::t_75b33bcbbe81ab 168
+crates/relay-server/src/main.rs
+  s_bef18bd0b6613e::t_d61be38db9f6b1 174
+  s_bef18bd0b6613e::t_e231cc262ba775 122
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.4.56-trip",
+  "base_commit_sha": "515004c3d552a0a381bd8d37ce0c742510137c2b",
+  "prompts": {},
+  "sessions": {
+    "s_bef18bd0b6613e": {
+      "agent_id": {
+        "tool": "deepseekharness",
+        "id": "session-d5422a24-f183-44b7-b9e8-2c7138dc8cc0",
+        "model": "codex/gpt-6.3-astra"
+      },
+      "human_author": "danzhewuju <danyuhao@qq.com>"
+    }
+  }
+}
