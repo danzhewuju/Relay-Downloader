@@ -119,6 +119,7 @@ async fn serve(cfg: Config) -> Result<()> {
         data_dir = %cfg.data_dir.display(),
         package_dir = ?cfg.package_dir,
         allowed_hosts = ?cfg.allowed_source_hosts,
+        source_connections = cfg.source_connections,
         "relay-server started"
     );
     axum::serve(
@@ -170,7 +171,7 @@ fn user_command(cfg: &Config, command: UserCommand) -> Result<()> {
             if users.is_empty() {
                 println!("（没有账号）");
             } else {
-                println!("{:<6} {:<24} {}", "ID", "用户名", "创建时间 (UTC)");
+                println!("{:<6} {:<24} 创建时间 (UTC)", "ID", "用户名");
                 for user in users {
                     let created = chrono::DateTime::<Utc>::from_timestamp(user.created_at, 0)
                         .map(|time| format!("{}", time.format("%Y-%m-%d %H:%M")))

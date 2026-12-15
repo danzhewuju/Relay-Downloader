@@ -1,12 +1,15 @@
 //! Upstream fetcher: policy-checked HTTP(S) reads, streaming SHA-256, retry
 //! with backoff, and the atomic publish of a fully verified job manifest.
 
+mod ranges;
+
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
+use futures_util::StreamExt;
 use relay_protocol::manifest_id;
 use reqwest::header::{HeaderMap, ACCEPT_ENCODING, LOCATION, RETRY_AFTER};
 use reqwest::{Client, Response, StatusCode, Url};
@@ -31,6 +34,7 @@ enum FetchError {
     },
     Permanent(String),
     Quota(String),
+    RangeUnsupported(&'static str),
 }
 
 impl FetchError {
@@ -55,6 +59,7 @@ impl std::fmt::Display for FetchError {
         match self {
             FetchError::Transient { message, .. } => f.write_str(message),
             FetchError::Permanent(message) | FetchError::Quota(message) => f.write_str(message),
+            FetchError::RangeUnsupported(reason) => f.write_str(reason),
         }
     }
 }
@@ -208,33 +213,53 @@ async fn fetch_one(
 ) -> Result<u64, FetchError> {
     let url = Url::parse(&file.source_url)
         .map_err(|error| FetchError::permanent(format!("源站 URL 无效：{error}")))?;
-    let mut attempt = 0u32;
+    let mut connections = state.cfg.source_connections;
+    let mut attempt = 1;
     loop {
-        attempt += 1;
-        match try_fetch(state, job_id, file, &url, completed_base).await {
+        let delay = match try_fetch(state, job_id, file, &url, completed_base, connections).await {
             Ok(size) => return Ok(size),
+            Err(FetchError::RangeUnsupported(reason)) if connections > 1 => {
+                tracing::warn!(
+                    job = job_id,
+                    file = file.id,
+                    reason,
+                    "分段取件已中止，重新单连接取件"
+                );
+                connections = 1;
+                Duration::ZERO
+            }
             Err(FetchError::Transient {
                 message,
                 retry_after,
             }) if attempt < MAX_ATTEMPTS => {
-                let backoff =
-                    retry_after.unwrap_or_else(|| Duration::from_secs((1u64 << attempt).min(30)));
-                let jitter = Duration::from_millis(rand::random::<u64>() % 750);
+                let delay = retry_delay(attempt, retry_after);
                 tracing::warn!(
                     file = %file.path,
                     attempt,
-                    "源站临时错误：{message}；将在 {:?} 后重试",
-                    backoff + jitter
+                    "源站临时错误：{message}；将在 {delay:?} 后重试"
                 );
-                // The retry starts from zero and may receive a different length.
-                let file_id = file.id;
-                let db = state.db.clone();
-                db_task(move || db.set_file_fetching(file_id)).await?;
-                tokio::time::sleep(backoff + jitter).await;
+                attempt += 1;
+                delay
             }
             Err(error) => return Err(error),
+        };
+        // A fresh GET may have a different length. Discard both progress counters.
+        let file_id = file.id;
+        let db = state.db.clone();
+        db_task(move || {
+            db.set_file_fetching(file_id)?;
+            db.set_job_bytes(job_id, completed_base, None, Utc::now().timestamp())
+        })
+        .await?;
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
         }
     }
+}
+
+fn retry_delay(attempt: u32, retry_after: Option<Duration>) -> Duration {
+    let backoff = retry_after.unwrap_or_else(|| Duration::from_secs((1u64 << attempt).min(30)));
+    backoff + Duration::from_millis(rand::random::<u64>() % 750)
 }
 
 async fn try_fetch(
@@ -243,8 +268,9 @@ async fn try_fetch(
     file: &JobFileRow,
     url: &Url,
     completed_base: u64,
+    connections: usize,
 ) -> Result<u64, FetchError> {
-    let mut response = open_source(state, url).await?;
+    let (source, response) = open_source(state, url, connections).await?;
     let content_length = response.content_length();
     let cfg = &state.cfg;
 
@@ -269,6 +295,7 @@ async fn try_fetch(
         db_task(move || db.set_file_size(file_id, size)).await?;
     }
 
+    let mut chunks = ranges::body(&source, response, connections, file).await;
     let temp_path = state.storage.new_temp_path();
     let _temp_guard = TempGuard {
         path: temp_path.clone(),
@@ -281,11 +308,8 @@ async fn try_fetch(
     let mut last_progress = Instant::now();
     let mut last_space_check: u64 = 0;
 
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|error| FetchError::transient(format!("读取源站数据失败：{error}")))?
-    {
+    while let Some(chunk) = chunks.next().await {
+        let chunk = chunk?;
         handle
             .write_all(&chunk)
             .await
@@ -386,31 +410,49 @@ async fn publish_file(
     Ok(())
 }
 
-async fn open_source(state: &Arc<AppState>, initial: &Url) -> Result<Response, FetchError> {
-    let initial_host = initial.host_str().unwrap_or("").to_ascii_lowercase();
+/// Reuse the final hop's pinned HTTP/1.1 client and its authorization decision.
+struct Source<'a> {
+    client: Client,
+    url: Url,
+    token: Option<&'a str>,
+}
+
+impl Source<'_> {
+    fn request(&self) -> reqwest::RequestBuilder {
+        let request = self
+            .client
+            .get(self.url.clone())
+            .header(ACCEPT_ENCODING, "identity");
+        match self.token {
+            Some(token) => request.bearer_auth(token),
+            None => request,
+        }
+    }
+}
+
+async fn open_source<'a>(
+    state: &'a AppState,
+    initial: &Url,
+    connections: usize,
+) -> Result<(Source<'a>, Response), FetchError> {
     let mut current = initial.clone();
     for _ in 0..=5 {
         let addresses = resolve_and_check(&state.cfg, &current).await?;
-        let client = build_client(&current, addresses[0])?;
-        let same_origin = current
-            .host_str()
-            .map(|host| host.eq_ignore_ascii_case(&initial_host))
-            .unwrap_or(false);
-        let mut request = client
-            .get(current.as_str())
-            .header(ACCEPT_ENCODING, "identity");
-        if same_origin {
-            if let Some(token) = state.cfg.token_for(&initial_host) {
-                request = request.bearer_auth(token);
-            }
-        }
-        let response = request
-            .send()
-            .await
-            .map_err(|error| FetchError::transient(format!("连接源站失败：{error}")))?;
+        let source = Source {
+            client: build_client(&current, addresses[0], connections)?,
+            token: if current.origin() == initial.origin() {
+                state.cfg.token_for(initial.host_str().unwrap_or_default())
+            } else {
+                None
+            },
+            url: current.clone(),
+        };
+        let response = source.request().send().await.map_err(|error| {
+            FetchError::transient(format!("连接源站失败：{}", error.without_url()))
+        })?;
         let status = response.status();
         if status == StatusCode::OK {
-            return Ok(response);
+            return Ok((source, response));
         }
         if status.is_redirection() {
             let location = response
@@ -430,7 +472,7 @@ async fn open_source(state: &Arc<AppState>, initial: &Url) -> Result<Response, F
     Err(FetchError::permanent("源站重定向次数过多"))
 }
 
-fn build_client(url: &Url, address: SocketAddr) -> Result<Client, FetchError> {
+fn build_client(url: &Url, address: SocketAddr, connections: usize) -> Result<Client, FetchError> {
     let mut builder = Client::builder()
         .user_agent(concat!("model-relay-server/", env!("CARGO_PKG_VERSION")))
         // HTTP/2 flow control throttled large upstream downloads on the HF CDN.
@@ -438,7 +480,7 @@ fn build_client(url: &Url, address: SocketAddr) -> Result<Client, FetchError> {
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(20))
         .read_timeout(Duration::from_secs(90))
-        .pool_max_idle_per_host(1);
+        .pool_max_idle_per_host(connections);
     if let Some(host) = url.host_str() {
         if host.parse::<IpAddr>().is_err() {
             // Pin the connection to the address we validated, so a second DNS

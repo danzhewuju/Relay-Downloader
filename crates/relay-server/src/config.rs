@@ -5,6 +5,8 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+const DEFAULT_SOURCE_CONNECTIONS: usize = 4;
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub listen: SocketAddr,
@@ -21,6 +23,8 @@ pub struct Config {
     pub max_job_bytes: u64,
     pub max_cache_bytes: u64,
     pub max_jobs_in_flight: usize,
+    /// Maximum concurrent upstream requests per file. One disables Range reads.
+    pub source_connections: usize,
     pub max_files_per_job: usize,
     pub max_active_downloads: usize,
     pub session_ttl_seconds: i64,
@@ -45,6 +49,13 @@ impl Config {
         let max_job_bytes = env_u64("RELAY_MAX_JOB_BYTES", 200 * 1024 * 1024 * 1024)?;
         let max_cache_bytes = env_u64("RELAY_MAX_CACHE_BYTES", 1024 * 1024 * 1024 * 1024)?;
         let max_jobs_in_flight = env_usize("RELAY_MAX_JOBS_IN_FLIGHT", 2)?;
+        let source_connections = env_u64(
+            "RELAY_SOURCE_CONNECTIONS",
+            DEFAULT_SOURCE_CONNECTIONS as u64,
+        )?;
+        if !(1..=8).contains(&source_connections) {
+            return Err("RELAY_SOURCE_CONNECTIONS 必须在 1 到 8 之间".to_owned());
+        }
         let max_files_per_job = env_usize("RELAY_MAX_FILES_PER_JOB", 5000)?;
         let max_active_downloads = env_usize("RELAY_MAX_ACTIVE_DOWNLOADS", 64)?;
         let session_ttl_seconds = env_u64("RELAY_SESSION_TTL_SECONDS", 30 * 24 * 3600)? as i64;
@@ -67,6 +78,7 @@ impl Config {
             max_job_bytes,
             max_cache_bytes,
             max_jobs_in_flight,
+            source_connections: source_connections as usize,
             max_files_per_job,
             max_active_downloads,
             session_ttl_seconds,
@@ -185,6 +197,7 @@ pub fn test_config(data_dir: &Path, allowed_hosts: Vec<String>) -> Config {
         max_job_bytes: 64 * 1024 * 1024,
         max_cache_bytes: 256 * 1024 * 1024,
         max_jobs_in_flight: 2,
+        source_connections: DEFAULT_SOURCE_CONNECTIONS,
         max_files_per_job: 100,
         max_active_downloads: 64,
         session_ttl_seconds: 3600,

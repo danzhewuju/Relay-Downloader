@@ -6,6 +6,29 @@ use relay_server::config::test_config;
 use relay_server::db::{CreateJobOutcome, Database, NewJobFile};
 use relay_server::storage::Storage;
 
+#[test]
+fn source_connection_limit_is_validated_at_startup() {
+    let dir = tempfile::tempdir().unwrap();
+    for value in ["0", "9", "invalid", "1", "4", "8"] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_relay-server"))
+            .arg("--data-dir")
+            .arg(dir.path())
+            .args(["user", "list"])
+            .env("RELAY_SOURCE_CONNECTIONS", value)
+            .output()
+            .unwrap();
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            output.status.success(),
+            matches!(value, "1" | "4" | "8"),
+            "{value}: {error}"
+        );
+        if !output.status.success() {
+            assert!(error.contains("RELAY_SOURCE_CONNECTIONS"), "{error}");
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn published_job_with_missing_cache_is_marked_failed_on_startup() {
     let dir = tempfile::tempdir().expect("temp dir");

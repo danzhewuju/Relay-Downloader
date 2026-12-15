@@ -171,6 +171,14 @@ macOS Intel 和 Linux ARM64 也有对应发布包。客户端无需 Rust 或 Doc
 
 ## 常见问题
 
+### 如何提高服务端取件速度
+
+在服务端设置 `RELAY_SOURCE_CONNECTIONS=4`，控制源站到 Relay 的单文件并发连接数。默认值为 `4`，千兆线路可用同一文件对比 `4` 和 `8`，遇到限流可调低，设为 `1` 关闭分段取件。客户端的 `-j` 只控制从 Relay 下载到本机的并发数。
+
+使用包含此功能的服务端版本。Docker Compose 在 `.env` 里修改后执行 `docker compose up -d --wait`。Linux 菜单部署在 `/etc/model-relay/server.env` 里修改后执行 `sudo systemctl restart model-relay`。启动日志的 `source_connections` 显示配置上限，取件日志出现 `源站 Range 并发取件` 表示已启用分段。
+
+分段要求文件大小已知且至少 8 MiB，源站支持字节范围请求，并且有强 ETag 或清单提供的 `sha256`。其他情况会使用单连接。详见[服务端环境变量](doc/reference.md#服务端环境变量)。
+
 ### 新建账号后仍提示「用户名或密码不正确」
 
 先用 `relay config --show` 核对**服务器地址和用户名**，或运行 `relay --username demo login` 显式指定账号。服务端对账号不存在和密码不匹配返回同一条提示。
