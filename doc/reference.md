@@ -1,6 +1,6 @@
 # Relay Downloader 技术参考
 
-[← 返回首页：快速上手与部署](../README.md)
+[← 中文首页](../README.zh-CN.md) · [使用指南](guide.zh-CN.md) · [English](../README.md)
 
 [手动部署](#手动部署服务端) · [命令参考](#命令参考) · [客户端配置](#客户端配置) · [服务端环境变量](#服务端环境变量) · [包目录](#包目录可选服务端) · [API 摘要](#api-摘要) · [发布包与构建](#发布包与构建)
 
@@ -27,7 +27,7 @@ sudo systemctl enable --now model-relay
 curl -fsS http://127.0.0.1:8080/healthz
 ```
 
-默认仅在本机监听；参见首页的 [Caddy + HTTPS](../README.md#公网访问用-https)。账号列表使用同一绝对路径执行 `relay-server --data-dir /var/lib/model-relay/data user list`（同样以服务用户运行）。手动回收缓存前先停止服务，再以服务用户对相同数据目录执行 `gc`。
+默认仅在本机监听；参见使用指南的 [Caddy + HTTPS](guide.zh-CN.md#公网访问用-https)。账号列表使用同一绝对路径执行 `relay-server --data-dir /var/lib/model-relay/data user list`（同样以服务用户运行）。手动回收缓存前先停止服务，再以服务用户对相同数据目录执行 `gc`。
 
 macOS 或 Windows 也可以直接运行服务端二进制，不使用 systemd。先用 `--data-dir <绝对路径> user add demo` 创建账号，再用相同 `--data-dir` 启动 `serve`；源站允许列表通过环境变量配置。
 
@@ -35,7 +35,7 @@ macOS 或 Windows 也可以直接运行服务端二进制，不使用 systemd。
 
 | 命令 | 说明 |
 |---|---|
-| `relay` | 进入[交互菜单](../README.md#菜单与命令行对照)，首次运行引导配置，按 `?` 查看快捷命令 |
+| `relay` | 进入[交互菜单](guide.zh-CN.md#菜单与命令行对照)，首次运行引导配置，按 `?` 查看快捷命令 |
 | `relay login` / `relay logout` | 登录并保存会话 / 撤销服务端会话并删除本地凭据 |
 | `relay pull <url> [--path 相对路径] [--wait]` | 提交单个 URL。可用 `--path weights/model.gguf` 自定义文件名或补充缺失的文件名 |
 | `relay pull --manifest <file> [--wait]` | 提交 JSON 清单。`--manifest` 与 `--path` 互斥 |
