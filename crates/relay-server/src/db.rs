@@ -6,6 +6,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use relay_protocol::JobState;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use thiserror::Error;
 
@@ -140,6 +141,29 @@ pub enum DeleteJobOutcome {
     NotFound,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobAction {
+    Pause,
+    Resume,
+    Cancel,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ControlOutcome {
+    Changed,
+    Unchanged,
+    Conflict,
+    NotFound,
+}
+
+/// Files are fetched in order, so only one prefix per job can be incomplete.
+pub struct Checkpoint {
+    pub offset: u64,
+    pub total: u64,
+    pub etag: Option<Vec<u8>>,
+    pub digest: Vec<u8>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Database {
     path: Arc<PathBuf>,
@@ -231,6 +255,15 @@ impl Database {
             CREATE INDEX IF NOT EXISTS idx_job_files_job ON job_files(job_id);
             CREATE INDEX IF NOT EXISTS idx_job_files_published
                 ON job_files(cached_at, id) WHERE deleted_at IS NULL;
+
+            CREATE TABLE IF NOT EXISTS fetch_checkpoints (
+                job_id INTEGER PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
+                file_id INTEGER NOT NULL UNIQUE REFERENCES job_files(id) ON DELETE CASCADE,
+                offset INTEGER NOT NULL,
+                total INTEGER NOT NULL,
+                etag BLOB,
+                digest BLOB NOT NULL
+            );
             "#,
         )?;
         Ok(())
@@ -530,20 +563,89 @@ impl Database {
             .map_err(DbError::from)
     }
 
-    pub fn set_job_fetching(&self, job_id: i64, now: i64) -> DbResult<()> {
+    /// Only a queued job may start. Old queue entries can outlive pause or deletion.
+    pub fn set_job_fetching(&self, job_id: i64, now: i64) -> DbResult<bool> {
         let conn = self.conn()?;
-        conn.execute(
+        let changed = conn.execute(
             "UPDATE jobs SET status = 'fetching', error = NULL, updated_at = ?1
-             WHERE id = ?2 AND status IN ('queued', 'fetching')",
+             WHERE id = ?2 AND status = 'queued'",
             params![now, job_id],
         )?;
-        Ok(())
+        Ok(changed > 0)
+    }
+
+    /// Called after the writer has stopped, under the same job lock as queue admission.
+    pub fn control_job(
+        &self,
+        user_id: i64,
+        job_id: i64,
+        action: JobAction,
+        now: i64,
+    ) -> DbResult<ControlOutcome> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let status: Option<String> = tx
+            .query_row(
+                "SELECT status FROM jobs WHERE id = ?1 AND user_id = ?2",
+                params![job_id, user_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(status) = status else {
+            return Ok(ControlOutcome::NotFound);
+        };
+        let Some(current) = JobState::from_db(&status) else {
+            return Ok(ControlOutcome::Conflict);
+        };
+        let next = match action {
+            JobAction::Pause if current.is_active() => JobState::Paused,
+            JobAction::Resume if current == JobState::Paused => JobState::Queued,
+            JobAction::Cancel if current.is_active() || current == JobState::Paused => {
+                JobState::Canceled
+            }
+            JobAction::Pause if current == JobState::Paused => {
+                return Ok(ControlOutcome::Unchanged)
+            }
+            JobAction::Resume if current.is_active() => return Ok(ControlOutcome::Unchanged),
+            JobAction::Cancel if current == JobState::Canceled => {
+                return Ok(ControlOutcome::Unchanged)
+            }
+            _ => return Ok(ControlOutcome::Conflict),
+        };
+        match action {
+            JobAction::Pause => {
+                tx.execute(
+                    "UPDATE job_files SET status = 'paused',
+                        bytes_done = COALESCE((SELECT offset FROM fetch_checkpoints WHERE file_id = job_files.id), 0)
+                     WHERE job_id = ?1 AND status != 'done'", [job_id],
+                )?;
+            }
+            JobAction::Resume => {
+                tx.execute("UPDATE job_files SET status = 'pending' WHERE job_id = ?1 AND status = 'paused'", [job_id])?;
+            }
+            JobAction::Cancel => {
+                tx.execute("DELETE FROM fetch_checkpoints WHERE job_id = ?1", [job_id])?;
+                tx.execute(
+                    "UPDATE job_files SET status = 'canceled', blob_id = NULL, cached_at = NULL,
+                     bytes_done = 0, error = NULL WHERE job_id = ?1",
+                    [job_id],
+                )?;
+            }
+        }
+        tx.execute(
+            "UPDATE jobs SET status = ?1, updated_at = ?2, error = NULL,
+                bytes_done = (SELECT COALESCE(SUM(bytes_done), 0) FROM job_files WHERE job_id = ?3)
+             WHERE id = ?3 AND user_id = ?4",
+            params![next.as_str(), now, job_id, user_id],
+        )?;
+        tx.commit()?;
+        Ok(ControlOutcome::Changed)
     }
 
     pub fn set_job_verifying(&self, job_id: i64, now: i64) -> DbResult<()> {
         let conn = self.conn()?;
         conn.execute(
-            "UPDATE jobs SET status = 'verifying', updated_at = ?1 WHERE id = ?2",
+            "UPDATE jobs SET status = 'verifying', updated_at = ?1 WHERE id = ?2 AND status IN ('queued', 'fetching')",
             params![now, job_id],
         )?;
         Ok(())
@@ -582,7 +684,7 @@ impl Database {
         conn.execute(
             "UPDATE jobs SET status = 'ready', manifest_id = ?1, total_bytes = ?2,
                     bytes_done = ?2, error = NULL, updated_at = ?3
-             WHERE id = ?4",
+             WHERE id = ?4 AND status IN ('queued', 'fetching', 'verifying')",
             params![manifest_id, total_bytes as i64, now, job_id],
         )?;
         Ok(())
@@ -592,7 +694,7 @@ impl Database {
         let conn = self.conn()?;
         conn.execute(
             "UPDATE jobs SET status = 'failed', error = ?1, updated_at = ?2
-             WHERE id = ?3 AND status NOT IN ('ready', 'partial', 'removed')",
+             WHERE id = ?3 AND status IN ('queued', 'fetching', 'verifying')",
             params![error, now, job_id],
         )?;
         Ok(())
@@ -601,7 +703,9 @@ impl Database {
     pub fn set_file_fetching(&self, file_id: i64) -> DbResult<()> {
         let conn = self.conn()?;
         conn.execute(
-            "UPDATE job_files SET status = 'fetching', error = NULL, size = NULL, bytes_done = 0
+            "UPDATE job_files SET status = 'fetching', error = NULL,
+                 size = (SELECT total FROM fetch_checkpoints WHERE file_id = ?1),
+                 bytes_done = COALESCE((SELECT offset FROM fetch_checkpoints WHERE file_id = ?1), 0)
              WHERE id = ?1",
             params![file_id],
         )?;
@@ -639,6 +743,10 @@ impl Database {
         let mut conn = self.conn()?;
         let tx = conn.transaction()?;
         tx.execute(
+            "DELETE FROM fetch_checkpoints WHERE file_id = ?1",
+            [file_id],
+        )?;
+        tx.execute(
             "UPDATE job_files
              SET status = 'done', sha256 = ?1, size = ?2, bytes_done = ?2,
                  blob_id = ?3, cached_at = ?4, error = NULL
@@ -665,9 +773,47 @@ impl Database {
         Ok(())
     }
 
-    /// Requeue every unfinished job after a restart. The file that was being
-    /// fetched is reset to `pending` and intentionally re-fetched from zero;
-    /// files that were already verified keep their cache object.
+    pub fn checkpoint(&self, file_id: i64) -> DbResult<Option<Checkpoint>> {
+        Ok(self
+            .conn()?
+            .query_row(
+                "SELECT offset, total, etag, digest FROM fetch_checkpoints WHERE file_id = ?1",
+                [file_id],
+                |row| {
+                    Ok(Checkpoint {
+                        offset: row.get(0)?,
+                        total: row.get(1)?,
+                        etag: row.get(2)?,
+                        digest: row.get(3)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    pub fn save_checkpoint(&self, job_id: i64, file_id: i64, prefix: Checkpoint) -> DbResult<()> {
+        self.conn()?.execute(
+            "INSERT OR REPLACE INTO fetch_checkpoints (job_id, file_id, offset, total, etag, digest)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![job_id, file_id, prefix.offset, prefix.total, prefix.etag, prefix.digest],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_checkpoint(&self, job_id: i64) -> DbResult<()> {
+        self.conn()?
+            .execute("DELETE FROM fetch_checkpoints WHERE job_id = ?1", [job_id])?;
+        Ok(())
+    }
+
+    pub fn checkpoint_jobs(&self) -> DbResult<std::collections::HashSet<i64>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare("SELECT job_id FROM fetch_checkpoints")?;
+        let rows = stmt.query_map([], |row| row.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Recover only automatic work. A user's pause survives a server restart.
     pub fn recover_jobs(&self, now: i64) -> DbResult<Vec<i64>> {
         let mut conn = self.conn()?;
         let tx = conn.transaction()?;
@@ -679,8 +825,11 @@ impl Database {
             rows.collect::<Result<Vec<_>, _>>()?
         };
         tx.execute(
-            "UPDATE job_files SET status = 'pending', size = NULL, bytes_done = 0, error = NULL
-             WHERE status IN ('fetching', 'pending')",
+            "UPDATE job_files SET status = 'pending', error = NULL,
+                 size = (SELECT total FROM fetch_checkpoints WHERE file_id = job_files.id),
+                 bytes_done = COALESCE((SELECT offset FROM fetch_checkpoints WHERE file_id = job_files.id), 0)
+             WHERE status IN ('fetching', 'pending')
+               AND job_id IN (SELECT id FROM jobs WHERE status IN ('queued', 'fetching', 'verifying'))",
             [],
         )?;
         tx.execute(
@@ -734,9 +883,12 @@ impl Database {
 
     pub fn cache_usage(&self) -> DbResult<u64> {
         let conn = self.conn()?;
-        let total: i64 = conn.query_row("SELECT COALESCE(SUM(size), 0) FROM blobs", [], |row| {
-            row.get(0)
-        })?;
+        let total: i64 = conn.query_row(
+            "SELECT (SELECT COALESCE(SUM(size), 0) FROM blobs)
+            + (SELECT COALESCE(SUM(offset), 0) FROM fetch_checkpoints)",
+            [],
+            |row| row.get(0),
+        )?;
         Ok(total.max(0) as u64)
     }
 
@@ -877,8 +1029,7 @@ impl Database {
         .map_err(DbError::from)
     }
 
-    /// Only failed jobs need explicit cleanup. Keep IDs for idempotent retries
-    /// and release any files cached before the failure in the same transaction.
+    /// Keep IDs for idempotent retries and release unpublished cache references.
     pub fn delete_job(&self, user_id: i64, job_id: i64, now: i64) -> DbResult<DeleteJobOutcome> {
         let mut conn = self.conn()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -892,9 +1043,10 @@ impl Database {
         match status.as_deref() {
             None => return Ok(DeleteJobOutcome::NotFound),
             Some("removed") => return Ok(DeleteJobOutcome::AlreadyDeleted),
-            Some("failed") => {}
+            Some("failed" | "paused" | "canceled") => {}
             _ => return Ok(DeleteJobOutcome::NotRemovable),
         }
+        tx.execute("DELETE FROM fetch_checkpoints WHERE job_id = ?1", [job_id])?;
         tx.execute(
             "UPDATE job_files SET deleted_at = ?1, blob_id = NULL, error = NULL
              WHERE job_id = ?2 AND deleted_at IS NULL",

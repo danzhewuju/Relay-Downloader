@@ -9,10 +9,11 @@ use std::time::Duration;
 
 use axum::body::{Body, Bytes};
 use axum::extract::State;
-use axum::http::{header, HeaderValue, StatusCode, Uri, Version};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri, Version};
 use axum::response::{IntoResponse, Response};
 use axum::Router;
 use chrono::Utc;
+use futures_util::{stream, StreamExt};
 use relay_server::auth;
 use relay_server::config::test_config;
 use reqwest::{Client, Method};
@@ -30,6 +31,7 @@ const OTHER_PASSWORD: &str = "another-horse-456";
 struct TestEnv {
     base: String,
     upstream_base: String,
+    state: Arc<relay_server::AppState>,
     package_dir: std::path::PathBuf,
     user_id: i64,
     client: Client,
@@ -118,6 +120,7 @@ async fn setup_with_upstream(upstream_app: Router) -> TestEnv {
     TestEnv {
         base: format!("http://{relay_addr}"),
         upstream_base: format!("http://{upstream_addr}"),
+        state,
         package_dir,
         user_id,
         client: Client::builder()
@@ -167,6 +170,44 @@ async fn submit(
     (status, body)
 }
 
+async fn submit_file(env: &TestEnv, token: &str, path: &str) -> String {
+    let manifest =
+        json!({"files": [{"path": path, "url": format!("{}/{path}", env.upstream_base)}]});
+    let (status, created) = submit(env, token, &manifest, None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{created}");
+    created["job_id"].as_str().unwrap().to_owned()
+}
+
+async fn assert_job_action(
+    env: &TestEnv,
+    token: &str,
+    id: &str,
+    action: &str,
+    expected: StatusCode,
+) {
+    let url = format!("{}/v1/jobs/{id}", env.base);
+    let request = match action {
+        "delete" => env.client.delete(url),
+        _ => env.client.post(format!("{url}/{action}")),
+    };
+    let response = request.bearer_auth(token).send().await.unwrap();
+    assert_eq!(response.status(), expected, "{action} {id}");
+}
+
+async fn job_status(env: &TestEnv, token: &str, job_id: &str) -> Value {
+    env.client
+        .get(format!("{}/v1/jobs/{job_id}", env.base))
+        .bearer_auth(token)
+        .send()
+        .await
+        .expect("job status request")
+        .error_for_status()
+        .expect("job status")
+        .json()
+        .await
+        .expect("job status json")
+}
+
 async fn wait_for_job(
     env: &TestEnv,
     token: &str,
@@ -175,14 +216,7 @@ async fn wait_for_job(
 ) -> Value {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
-        let response = env
-            .client
-            .get(format!("{}/v1/jobs/{job_id}", env.base))
-            .bearer_auth(token)
-            .send()
-            .await
-            .expect("job status request");
-        let body: Value = response.json().await.expect("job status json");
+        let body = job_status(env, token, job_id).await;
         if matches_status(&body) {
             return body;
         }
@@ -216,6 +250,293 @@ async fn wait_until(mut condition: impl FnMut() -> bool) {
             "condition did not become true in time"
         );
         tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queued_job_controls_skip_stale_entries_and_resume_once() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let seen = requests.clone();
+    let upstream = Router::new().fallback(move |uri: Uri| {
+        seen.lock().unwrap().push(uri.path().to_owned());
+        async { "ok" }
+    });
+    let env = setup_with_upstream(upstream).await;
+    let token = login(&env, USER, PASSWORD).await.unwrap();
+    let other = login(&env, OTHER_USER, OTHER_PASSWORD).await.unwrap();
+
+    // Hold every slot so the controls run before any upstream requests.
+    let slots = &env.state.fetch_semaphore;
+    let mut held = slots
+        .try_acquire_many(env.state.cfg.max_jobs_in_flight as u32)
+        .unwrap();
+    let paused = submit_file(&env, &token, "paused").await;
+    let canceled = submit_file(&env, &token, "canceled").await;
+    let deleted = submit_file(&env, &token, "deleted").await;
+    let missing = relay_protocol::job_id(999_999);
+    for action in ["pause", "resume", "cancel", "delete"] {
+        assert_job_action(&env, &other, &paused, action, StatusCode::NOT_FOUND).await;
+        assert_job_action(&env, &token, &missing, action, StatusCode::NOT_FOUND).await;
+    }
+    assert_eq!(job_status(&env, &token, &paused).await["status"], "queued");
+    assert_job_action(&env, &token, &paused, "delete", StatusCode::CONFLICT).await;
+    for _ in 0..2 {
+        assert_job_action(&env, &token, &paused, "pause", StatusCode::NO_CONTENT).await;
+    }
+    assert_job_action(&env, &token, &canceled, "cancel", StatusCode::NO_CONTENT).await;
+    assert_job_action(&env, &token, &deleted, "pause", StatusCode::NO_CONTENT).await;
+    assert_job_action(&env, &token, &deleted, "delete", StatusCode::NO_CONTENT).await;
+
+    // With just one slot the last job can finish only after the earlier entries drain.
+    let marker = submit_file(&env, &token, "marker").await;
+    drop(held.split(1).unwrap());
+    assert_eq!(wait_ready(&env, &token, &marker).await["status"], "ready");
+    assert_eq!(*requests.lock().unwrap(), ["/marker"]);
+    let job = job_status(&env, &token, &paused).await;
+    assert_eq!(job["status"], "paused");
+    assert_eq!(job["files"][0]["status"], "paused");
+    assert_eq!(
+        job_status(&env, &token, &canceled).await["status"],
+        "canceled"
+    );
+    assert_eq!(
+        job_status(&env, &token, &deleted).await["status"],
+        "removed"
+    );
+    for action in ["pause", "resume", "cancel", "delete"] {
+        assert_job_action(&env, &token, &marker, action, StatusCode::CONFLICT).await;
+    }
+
+    let gate = tokio::time::timeout(Duration::from_secs(5), slots.acquire())
+        .await
+        .expect("marker released its slot")
+        .unwrap();
+    tokio::join!(
+        assert_job_action(&env, &token, &paused, "resume", StatusCode::NO_CONTENT),
+        assert_job_action(&env, &token, &paused, "resume", StatusCode::NO_CONTENT),
+    );
+    assert_eq!(job_status(&env, &token, &paused).await["status"], "queued");
+    drop(gate);
+    assert_eq!(wait_ready(&env, &token, &paused).await["status"], "ready");
+    assert_eq!(*requests.lock().unwrap(), ["/marker", "/paused"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_releases_completed_blobs_and_keeps_history_until_deleted() {
+    let upstream = Router::new().fallback(|uri: Uri| async move {
+        if uri.path() == "/second" {
+            std::future::pending::<()>().await;
+        }
+        "first"
+    });
+    let env = setup_with_upstream(upstream).await;
+    let token = login(&env, USER, PASSWORD).await.unwrap();
+    let manifest = json!({"files": [
+        {"path": "first", "url": format!("{}/first", env.upstream_base)},
+        {"path": "second", "url": format!("{}/second", env.upstream_base)}
+    ]});
+    let (status, created) = submit(&env, &token, &manifest, None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{created}");
+    let id = created["job_id"].as_str().unwrap();
+    let job = wait_for_job(&env, &token, id, |job| {
+        job["files"][1]["status"] == "fetching"
+    })
+    .await;
+    assert_eq!(job["files"][0]["status"], "done");
+    let db = &env.state.db;
+    let first = db
+        .get_job_file(relay_protocol::parse_job_id(id).unwrap(), "first")
+        .unwrap()
+        .unwrap();
+    let blob = first.blob_id.unwrap();
+    assert_job_action(&env, &token, id, "pause", StatusCode::NO_CONTENT).await;
+    assert_eq!(db.blob_ref_count(blob).unwrap(), 1);
+    for _ in 0..2 {
+        assert_job_action(&env, &token, id, "cancel", StatusCode::NO_CONTENT).await;
+    }
+    assert_eq!(db.blob_ref_count(blob).unwrap(), 0);
+    for action in ["pause", "resume"] {
+        assert_job_action(&env, &token, id, action, StatusCode::CONFLICT).await;
+    }
+    let job = job_status(&env, &token, id).await;
+    assert_eq!(job["status"], "canceled");
+    assert_eq!(job["files"][0]["status"], "canceled");
+    assert_eq!(job["files"][1]["status"], "canceled");
+    assert!(job["manifest_id"].is_null());
+
+    let list = || {
+        env.client
+            .get(format!("{}/v1/jobs", env.base))
+            .bearer_auth(&token)
+    };
+    let page: relay_protocol::JobListResponse = list().send().await.unwrap().json().await.unwrap();
+    assert_eq!(page.jobs.len(), 1);
+    assert_eq!(page.jobs[0].job_id, id);
+    assert_eq!(page.jobs[0].status, relay_protocol::JobState::Canceled);
+    for _ in 0..2 {
+        assert_job_action(&env, &token, id, "delete", StatusCode::NO_CONTENT).await;
+    }
+    let page: relay_protocol::JobListResponse = list().send().await.unwrap().json().await.unwrap();
+    assert!(page.jobs.is_empty());
+    assert_job_action(&env, &token, id, "resume", StatusCode::CONFLICT).await;
+}
+
+// The first GET never finishes. A control must interrupt a blocked network read
+// and persist the writer's exact offset, even before the first progress tick.
+fn stalled_prefix() -> Response {
+    let first = stream::iter([Ok::<_, Infallible>(Bytes::from_static(b"abc"))]);
+    Response::builder()
+        .header(header::ETAG, "\"v1\"")
+        .header(header::CONTENT_LENGTH, 6)
+        .body(Body::from_stream(first.chain(stream::pending())))
+        .unwrap()
+}
+
+async fn wait_for_prefix(env: &TestEnv, id: &str) -> std::path::PathBuf {
+    let path = env
+        .state
+        .storage
+        .partial_path(relay_protocol::parse_job_id(id).unwrap());
+    wait_until(|| path.metadata().is_ok_and(|m| m.len() == 3)).await;
+    path
+}
+
+#[tokio::test]
+async fn resume_uses_checked_prefix_and_never_mixes_revisions() {
+    let requests = Arc::new(Mutex::new(HashMap::<String, Vec<HeaderMap>>::new()));
+    let seen = requests.clone();
+    let upstream = Router::new().fallback(move |uri: Uri, headers: HeaderMap| {
+        let mut seen = seen.lock().unwrap();
+        let history = seen.entry(uri.path().to_owned()).or_default();
+        let range = headers.contains_key(header::RANGE);
+        history.push(headers);
+        let response = if history.len() == 1 {
+            stalled_prefix()
+        } else if range && uri.path() != "/ignored" {
+            let tag = if uri.path() == "/changed" {
+                "\"v2\""
+            } else {
+                "\"v1\""
+            };
+            Response::builder()
+                .status(StatusCode::PARTIAL_CONTENT)
+                .header(header::ETAG, tag)
+                .header(header::CONTENT_RANGE, "bytes 3-5/6")
+                .body(Body::from("def"))
+                .unwrap()
+        } else {
+            Body::from("UVWXYZ").into_response()
+        };
+        async move { response }
+    });
+    let env = setup_with_upstream(upstream).await;
+    let token = login(&env, USER, PASSWORD).await.unwrap();
+    for name in ["resume", "changed", "corrupt", "ignored"] {
+        let id = submit_file(&env, &token, name).await;
+        let numeric = relay_protocol::parse_job_id(&id).unwrap();
+        let path = wait_for_prefix(&env, &id).await;
+        let usage = env.state.cache_usage().unwrap();
+        assert_job_action(&env, &token, &id, "pause", StatusCode::NO_CONTENT).await;
+        assert_eq!(env.state.cache_usage().unwrap(), usage + 3);
+        let db = &env.state.db;
+        let checkpoints = db.checkpoint_jobs().unwrap();
+        assert!(checkpoints.contains(&numeric));
+        env.state
+            .storage
+            .cleanup_tmp(Duration::ZERO, &checkpoints)
+            .unwrap();
+        assert!(db.recover_jobs(Utc::now().timestamp()).unwrap().is_empty());
+        let paused = job_status(&env, &token, &id).await;
+        assert_eq!(paused["status"], "paused");
+        assert_eq!(paused["bytes_done"], 3);
+        assert_eq!(paused["bytes_total"], 6);
+        assert_eq!(std::fs::read(&path).unwrap(), b"abc");
+        if name == "corrupt" {
+            std::fs::write(&path, b"xxx").unwrap();
+        }
+        assert_job_action(&env, &token, &id, "resume", StatusCode::NO_CONTENT).await;
+        let done = wait_ready(&env, &token, &id).await;
+        assert_eq!(done["status"], "ready", "{done}");
+        let file = db.get_job_files(numeric).unwrap().remove(0);
+        let expected = if name == "resume" {
+            b"abcdef"
+        } else {
+            b"UVWXYZ"
+        };
+        assert_eq!(file.sha256.unwrap(), sha256_hex(expected));
+        assert!(!path.exists() && db.checkpoint_jobs().unwrap().is_empty());
+        let history = &requests.lock().unwrap()[&format!("/{name}")];
+        assert_eq!(history.len(), if name == "changed" { 3 } else { 2 });
+        if name != "corrupt" {
+            assert_eq!(history[1][header::RANGE], "bytes=3-5");
+            assert_eq!(history[1][header::IF_RANGE], "\"v1\"");
+        }
+        if matches!(name, "changed" | "corrupt") {
+            assert!(!history.last().unwrap().contains_key(header::RANGE));
+        }
+    }
+}
+
+#[tokio::test]
+async fn unvalidated_source_restarts_only_the_incomplete_file() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let seen = requests.clone();
+    let upstream = Router::new().fallback(move |uri: Uri, headers: HeaderMap| {
+        assert!(!headers.contains_key(header::RANGE));
+        let mut paths = seen.lock().unwrap();
+        paths.push(uri.path().to_owned());
+        let response = if paths.len() == 2 {
+            let mut response = stalled_prefix();
+            response.headers_mut().remove(header::ETAG);
+            response
+        } else {
+            Body::from("complete").into_response()
+        };
+        async move { response }
+    });
+    let env = setup_with_upstream(upstream).await;
+    let token = login(&env, USER, PASSWORD).await.unwrap();
+    let manifest = json!({"files": [
+        {"path": "one", "url": format!("{}/one", env.upstream_base)},
+        {"path": "two", "url": format!("{}/two", env.upstream_base)}
+    ]});
+    let (_, created) = submit(&env, &token, &manifest, None).await;
+    let id = created["job_id"].as_str().unwrap();
+    let path = wait_for_prefix(&env, id).await;
+    assert_job_action(&env, &token, id, "pause", StatusCode::NO_CONTENT).await;
+    let paused = job_status(&env, &token, id).await;
+    assert_eq!(paused["bytes_done"], 8);
+    assert_eq!(paused["files"][1]["bytes_done"], 0);
+    assert!(!path.exists());
+    assert_job_action(&env, &token, id, "resume", StatusCode::NO_CONTENT).await;
+    assert_eq!(wait_ready(&env, &token, id).await["status"], "ready");
+    assert_eq!(*requests.lock().unwrap(), ["/one", "/two", "/two"]);
+}
+
+#[tokio::test]
+async fn cancellation_and_paused_deletion_reclaim_parts_without_waiting_for_origin() {
+    let upstream = Router::new().fallback(|| async { stalled_prefix() });
+    let env = setup_with_upstream(upstream).await;
+    let token = login(&env, USER, PASSWORD).await.unwrap();
+    let other = login(&env, OTHER_USER, OTHER_PASSWORD).await.unwrap();
+    for action in ["cancel", "delete"] {
+        let id = submit_file(&env, &token, action).await;
+        let path = wait_for_prefix(&env, &id).await;
+        assert_job_action(&env, &other, &id, "cancel", StatusCode::NOT_FOUND).await;
+        assert_eq!(job_status(&env, &token, &id).await["status"], "fetching");
+        if action == "delete" {
+            assert_job_action(&env, &token, &id, "pause", StatusCode::NO_CONTENT).await;
+            assert!(path.exists());
+        }
+        assert_job_action(&env, &token, &id, action, StatusCode::NO_CONTENT).await;
+        assert!(!path.exists());
+        assert_eq!(env.state.cache_usage().unwrap(), 0);
+        assert!(env
+            .state
+            .db
+            .recover_jobs(Utc::now().timestamp())
+            .unwrap()
+            .is_empty());
     }
 }
 

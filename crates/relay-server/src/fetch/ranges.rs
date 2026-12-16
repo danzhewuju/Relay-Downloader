@@ -11,24 +11,41 @@ use reqwest::header::{
 use reqwest::{Response, StatusCode};
 
 use super::{classify_status, retry_delay, FetchError, JobFileRow, Source};
+use crate::db::Checkpoint;
 
 const MIN_FILE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_PART_BYTES: u64 = 8 * 1024 * 1024;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const PART_ATTEMPTS: u32 = 3;
 
+fn single(response: Response) -> BoxStream<'static, Result<Bytes, FetchError>> {
+    response
+        .bytes_stream()
+        .map(|item| item.map_err(read_error))
+        .boxed()
+}
+
+pub(super) fn validator(response: &Response) -> Option<HeaderValue> {
+    response
+        .headers()
+        .get(ETAG)
+        .filter(|v| strong_etag(v))
+        .cloned()
+}
+
 pub(super) async fn body<'a>(
     source: &'a Source<'_>,
     initial: Response,
     connections: usize,
     file: &JobFileRow,
+    resume: Option<Plan>,
 ) -> BoxStream<'a, Result<Bytes, FetchError>> {
-    let single = |response: Response| {
-        response
-            .bytes_stream()
-            .map(|item| item.map_err(read_error))
-            .boxed()
-    };
+    if let Some(plan) = resume {
+        if plan.count() == 1 {
+            return single(initial);
+        }
+        return plan.stream(source, connections, vec![initial]);
+    }
     let Some(total) = initial.content_length().filter(|&n| n >= MIN_FILE_BYTES) else {
         return single(initial);
     };
@@ -43,7 +60,7 @@ pub(super) async fn body<'a>(
     }
 
     // A matching length alone cannot rule out mixing revisions of a mutable URL.
-    let etag = headers.get(ETAG).filter(|v| strong_etag(v));
+    let etag = validator(&initial);
     if etag.is_none() && file.expected_sha256.is_none() {
         tracing::info!(
             file = file.id,
@@ -52,16 +69,16 @@ pub(super) async fn body<'a>(
         return single(initial);
     }
     let plan = Plan {
-        source,
+        start: 0,
         total,
         part_size: total.div_ceil(connections as u64).min(MAX_PART_BYTES),
-        etag: etag.cloned(),
+        etag,
     };
 
     // Keep the original GET intact until one real Range request succeeds. If the
     // server ignores Range, finish that GET without issuing more full downloads.
     // Some origins serialize connections and cannot respond while the first GET is open.
-    let second = match tokio::time::timeout(PROBE_TIMEOUT, plan.open(plan.part(1))).await {
+    let second = match tokio::time::timeout(PROBE_TIMEOUT, plan.open(source, plan.part(1))).await {
         Ok(Ok(response)) => response,
         Ok(Err(error)) => {
             tracing::info!(file = file.id, %error, "源站 Range 探测失败，继续单连接取件");
@@ -79,53 +96,120 @@ pub(super) async fn body<'a>(
         "源站 Range 并发取件"
     );
 
-    // `buffered` polls requests concurrently but yields only in offset order.
-    // Dropping the stream on any failure also cancels all outstanding reads.
-    let mut opened = [initial, second].into_iter();
-    stream::iter(0..total.div_ceil(plan.part_size))
-        .map(move |index| {
-            let part = plan.part(index);
-            let response = opened.next();
-            let plan = plan.clone();
-            async move { plan.download(part, response).await }
-        })
-        .buffered(connections)
-        .boxed()
+    plan.stream(source, connections, vec![initial, second])
 }
 
 #[derive(Clone)]
-struct Plan<'a> {
-    source: &'a Source<'a>,
+pub(super) struct Plan {
+    start: u64,
     total: u64,
     part_size: u64,
     etag: Option<HeaderValue>,
 }
 
-impl Plan<'_> {
+impl Plan {
+    pub(super) fn resume(
+        prefix: &Checkpoint,
+        file: &JobFileRow,
+        connections: usize,
+    ) -> Result<Self, FetchError> {
+        let etag = prefix
+            .etag
+            .as_deref()
+            .and_then(|v| HeaderValue::from_bytes(v).ok())
+            .filter(strong_etag);
+        if (etag.is_none() && file.expected_sha256.is_none())
+            || prefix.offset == 0
+            || prefix.offset >= prefix.total
+        {
+            return Err(FetchError::RangeUnsupported("断点缺少可验证的版本或长度"));
+        }
+        let remaining = prefix.total - prefix.offset;
+        let part_size = if connections == 1 || remaining < MIN_FILE_BYTES {
+            remaining
+        } else {
+            remaining.div_ceil(connections as u64).min(MAX_PART_BYTES)
+        };
+        Ok(Self {
+            start: prefix.offset,
+            total: prefix.total,
+            part_size,
+            etag,
+        })
+    }
+
+    fn count(&self) -> u64 {
+        (self.total - self.start).div_ceil(self.part_size)
+    }
+
+    // Only contiguous parts reach the writer. Dropping the stream stops every GET.
+    fn stream<'a>(
+        self,
+        source: &'a Source<'_>,
+        connections: usize,
+        opened: Vec<Response>,
+    ) -> BoxStream<'a, Result<Bytes, FetchError>> {
+        let mut opened = opened.into_iter();
+        stream::iter(0..self.count())
+            .map(move |index| {
+                let part = self.part(index);
+                let response = opened.next();
+                let plan = self.clone();
+                async move { plan.download(source, part, response).await }
+            })
+            .buffered(connections)
+            .boxed()
+    }
+
     fn part(&self, index: u64) -> Chunk {
-        let offset = index * self.part_size;
+        let offset = self.start + index * self.part_size;
         Chunk {
             offset,
             len: self.part_size.min(self.total - offset),
         }
     }
 
-    async fn open(&self, part: Chunk) -> Result<Response, FetchError> {
-        let mut request = self.source.request().header(RANGE, part.range_header());
+    pub(super) fn first_request(&self, source: &Source<'_>) -> reqwest::RequestBuilder {
+        self.request(source, self.part(0))
+    }
+
+    pub(super) fn validate_first(
+        &self,
+        source: &Source<'_>,
+        response: Response,
+    ) -> Result<Response, FetchError> {
+        self.validate(source, self.part(0), response)
+    }
+
+    fn request(&self, source: &Source<'_>, part: Chunk) -> reqwest::RequestBuilder {
+        let mut request = source.request().header(RANGE, part.range_header());
         if let Some(etag) = &self.etag {
             request = request.header(IF_RANGE, etag);
         }
-        let response = request.send().await.map_err(read_error)?;
+        request
+    }
+
+    async fn open(&self, source: &Source<'_>, part: Chunk) -> Result<Response, FetchError> {
+        let response = self
+            .request(source, part)
+            .send()
+            .await
+            .map_err(read_error)?;
+        self.validate(source, part, response)
+    }
+
+    fn validate(
+        &self,
+        source: &Source<'_>,
+        part: Chunk,
+        response: Response,
+    ) -> Result<Response, FetchError> {
         let status = response.status();
         if status != StatusCode::PARTIAL_CONTENT {
             // Do not follow a new redirect using a pinned client's credentials.
             // A full restart goes through the normal per-hop policy checks.
             if status.is_server_error() || matches!(status.as_u16(), 408 | 425 | 429) {
-                return Err(classify_status(
-                    status,
-                    &self.source.url,
-                    response.headers(),
-                ));
+                return Err(classify_status(status, &source.url, response.headers()));
             }
             return Err(FetchError::RangeUnsupported("源站未返回 HTTP 206"));
         }
@@ -153,6 +237,7 @@ impl Plan<'_> {
 
     async fn download(
         &self,
+        source: &Source<'_>,
         part: Chunk,
         mut opened: Option<Response>,
     ) -> Result<Bytes, FetchError> {
@@ -161,7 +246,7 @@ impl Plan<'_> {
         loop {
             let response = match opened.take() {
                 Some(response) => Ok(response),
-                None => self.open(part).await,
+                None => self.open(source, part).await,
             };
             let result = match response {
                 Ok(response) => read_part(response, part.len as usize).await,
@@ -218,7 +303,7 @@ fn read_error(error: reqwest::Error) -> FetchError {
     FetchError::transient(format!("读取源站数据失败：{}", error.without_url()))
 }
 
-fn identity(response: &Response) -> bool {
+pub(super) fn identity(response: &Response) -> bool {
     response
         .headers()
         .get(CONTENT_ENCODING)
