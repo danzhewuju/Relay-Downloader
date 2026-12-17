@@ -19,25 +19,24 @@ pub fn read_line(prompt: &str, default: Option<&str>) -> Result<String> {
     }
     print!("：");
     io::stdout().flush()?;
-    let mut line = String::new();
-    let read = io::stdin().read_line(&mut line)?;
-    if read == 0 {
-        bail!("输入已结束");
-    }
-    let trimmed = line.trim();
-    if trimmed.is_empty() {
+    let line = read_input()?;
+    if line.is_empty() {
         Ok(default.unwrap_or("").to_owned())
     } else {
-        Ok(trimmed.to_owned())
+        Ok(line)
     }
 }
 
-pub fn wait_for_enter() -> Result<()> {
+pub(crate) fn read_input() -> Result<String> {
     let mut line = String::new();
     if io::stdin().read_line(&mut line)? == 0 {
         bail!("输入已结束");
     }
-    Ok(())
+    Ok(line.trim().to_owned())
+}
+
+pub fn wait_for_enter() -> Result<()> {
+    read_input().map(|_| ())
 }
 
 pub fn read_password(prompt: &str) -> Result<String> {

@@ -220,6 +220,8 @@ pub enum JobState {
     Queued,
     Fetching,
     Verifying,
+    Paused,
+    Canceled,
     Ready,
     Failed,
     Partial,
@@ -232,6 +234,8 @@ impl JobState {
             JobState::Queued => "queued",
             JobState::Fetching => "fetching",
             JobState::Verifying => "verifying",
+            JobState::Paused => "paused",
+            JobState::Canceled => "canceled",
             JobState::Ready => "ready",
             JobState::Failed => "failed",
             JobState::Partial => "partial",
@@ -244,6 +248,8 @@ impl JobState {
             "queued" => JobState::Queued,
             "fetching" => JobState::Fetching,
             "verifying" => JobState::Verifying,
+            "paused" => JobState::Paused,
+            "canceled" => JobState::Canceled,
             "ready" => JobState::Ready,
             "failed" => JobState::Failed,
             "partial" => JobState::Partial,
@@ -252,11 +258,20 @@ impl JobState {
         })
     }
 
-    pub fn is_terminal(self) -> bool {
+    /// Can make progress without another user action.
+    pub fn is_active(self) -> bool {
+        matches!(self, Self::Queued | Self::Fetching | Self::Verifying)
+    }
+
+    pub fn can_remove(self) -> bool {
         matches!(
             self,
-            JobState::Ready | JobState::Failed | JobState::Partial | JobState::Removed
+            Self::Paused | Self::Canceled | Self::Failed | Self::Removed
         )
+    }
+
+    pub fn is_terminal(self) -> bool {
+        !self.is_active() && self != Self::Paused
     }
 
     pub fn can_download_whole_job(self) -> bool {
@@ -269,6 +284,8 @@ impl JobState {
 pub enum JobFileState {
     Pending,
     Fetching,
+    Paused,
+    Canceled,
     Done,
     Failed,
 }
@@ -278,6 +295,8 @@ impl JobFileState {
         match self {
             JobFileState::Pending => "pending",
             JobFileState::Fetching => "fetching",
+            JobFileState::Paused => "paused",
+            JobFileState::Canceled => "canceled",
             JobFileState::Done => "done",
             JobFileState::Failed => "failed",
         }
@@ -287,6 +306,8 @@ impl JobFileState {
         Some(match value {
             "pending" => JobFileState::Pending,
             "fetching" => JobFileState::Fetching,
+            "paused" => JobFileState::Paused,
+            "canceled" => JobFileState::Canceled,
             "done" => JobFileState::Done,
             "failed" => JobFileState::Failed,
             _ => return None,
@@ -437,6 +458,7 @@ pub mod error_codes {
     pub const IDEMPOTENCY_CONFLICT: &str = "idempotency_conflict";
     pub const JOB_NOT_READY: &str = "job_not_ready";
     pub const JOB_NOT_REMOVABLE: &str = "job_not_removable";
+    pub const JOB_STATE_CONFLICT: &str = "job_state_conflict";
     pub const JOB_PARTIAL: &str = "job_partial";
     pub const JOB_REMOVED: &str = "job_removed";
     pub const JOB_FAILED: &str = "job_failed";
@@ -556,6 +578,8 @@ mod tests {
             JobState::Queued,
             JobState::Fetching,
             JobState::Verifying,
+            JobState::Paused,
+            JobState::Canceled,
             JobState::Ready,
             JobState::Failed,
             JobState::Partial,
@@ -566,5 +590,11 @@ mod tests {
         assert_eq!(JobState::from_db("bogus"), None);
         assert!(JobState::Removed.is_terminal());
         assert!(!JobState::Fetching.is_terminal());
+        assert!(!JobState::Paused.is_active() && !JobState::Paused.is_terminal());
+        assert!(JobState::Canceled.is_terminal());
+        assert!(JobState::Paused.can_remove() && JobState::Canceled.can_remove());
+        for state in [JobFileState::Paused, JobFileState::Canceled] {
+            assert_eq!(JobFileState::from_db(state.as_str()), Some(state));
+        }
     }
 }

@@ -40,20 +40,23 @@ macOS 或 Windows 也可以直接运行服务端二进制，不使用 systemd。
 | `relay pull <url> [--path 相对路径] [--wait]` | 提交单个 URL。可用 `--path weights/model.gguf` 自定义文件名或补充缺失的文件名 |
 | `relay pull --manifest <file> [--wait]` | 提交 JSON 清单。`--manifest` 与 `--path` 互斥 |
 | `relay jobs [--limit N] [--all]` | 按最新在前列出任务，默认每页 50 条，范围 1–100 |
-| `relay status j_17 [--watch]` | 查看逐文件进度。`--watch` 持续跟踪至任务结束，Ctrl+C 可停止跟踪 |
+| `relay status j_17 [--watch]` | 查看逐文件进度。`--watch` 跟踪至暂停或任务结束，Ctrl+C 只退出跟踪 |
+| `relay pause j_17` | 暂停排队中、取件中或校验中的任务，保留已完成文件和可用断点 |
+| `relay resume j_17` | 将已暂停的任务重新排队。沿用原 ID，命令返回后在服务端后台继续 |
+| `relay cancel j_17 [--yes]` | 取消进行中或已暂停的任务，清除断点并释放缓存引用。保留已取消记录，无法恢复 |
 | `relay ls [关键词] [--limit N] [--all]` | 按路径筛选可下载的远端文件，默认每页 50 条，范围 1–200 |
 | `relay get j_17` | 下载整个就绪任务（`partial` 时提示并可选下载剩余文件） |
 | `relay get f_42` | 仅下载一个文件 |
 | `relay get … -j 8 -o D:\Temp --single-stream --force-lock` | 本次覆盖并发/目录；单流降级；接管遗留锁 |
 | `relay rm f_42 [--yes]` | 删除远端文件，保留本地副本。最后一个文件删除后，任务自动移出列表 |
-| `relay rm j_17 [--yes]` | 清理单个失败任务及其残留缓存。也可在任务列表输入 `d 序号` 并确认。运行中或仍可下载的任务受保护 |
+| `relay rm j_17 [--yes]` | 删除已暂停、已取消或失败的任务及其断点，释放残留缓存引用。运行中或仍可下载的任务受保护 |
 | `relay config [--show]` | 显示配置文件路径并在交互模式修改 |
 
-`jobs` 和 `ls` 默认显示第一页，`--all` 逐页输出全部结果。`pull --wait` 只等待服务端取件，随后可用 `get` 下载到本机。非交互终端执行 `rm` 必须加 `--yes`。
+`jobs` 和 `ls` 默认显示第一页，`--all` 逐页输出全部结果。`pull` 默认在提交成功后退出。`pull --wait` 只等待服务端取件，随后可用 `get` 下载到本机。关闭客户端不影响服务端取件。`get` 需要本机客户端运行，中断后在同一目录重试即可续传。非交互终端执行 `cancel` 或 `rm` 必须加 `-y` 或 `--yes`。
 
 `get` 的 `-j/--jobs`（1–64）和 `-o/--out` 只影响本次下载。中间层忽略 Range 请求并返回 200 时，默认停止分段下载。可用 `--single-stream` 改用单流。
 
-退出码 `0` 表示操作成功，`1` 表示运行失败，命令行参数解析失败返回 `2`。普通 `status` 成功查到失败任务时返回 `0`，`status --watch` 遇到失败或已移除任务返回 `1`。
+退出码 `0` 表示操作成功，`1` 表示运行失败，命令行参数解析失败返回 `2`。普通 `status` 查到任务就返回 `0`。`status --watch`、`pull --wait` 和等待取件的 `get` 遇到暂停、取消、失败或已移除任务会停止等待并返回 `1`。
 
 ## 客户端配置
 
@@ -87,9 +90,9 @@ chunk_mb = 4
 | `RELAY_ALLOW_PRIVATE_SOURCES` | `false` | **仅本地验收**：允许 http 与私网地址 |
 | `RELAY_ALLOW_HTTP_SOURCES` | `false` | 允许允许列表内的明文 http 源站；完整性依赖清单 `sha256` |
 | `RELAY_MAX_JOB_BYTES` | 200 GiB | 单任务字节上限 |
-| `RELAY_MAX_CACHE_BYTES` | 1 TiB | 缓存对象总大小上限 |
+| `RELAY_MAX_CACHE_BYTES` | 1 TiB | 缓存对象和已保存取件断点的总大小上限 |
 | `RELAY_MAX_JOBS_IN_FLIGHT` | `2` | 同时取件的任务数 |
-| `RELAY_SOURCE_CONNECTIONS` | `4` | 单个文件从源站取件的并发连接上限，取值 `1` 到 `8`，设为 `1` 关闭 Range 取件 |
+| `RELAY_SOURCE_CONNECTIONS` | `4` | 单个文件从源站取件的并发连接上限，取值 `1` 到 `8`。设为 `1` 关闭并发分段，仍可使用单连接 Range 续传 |
 | `RELAY_MAX_FILES_PER_JOB` | `5000` | 单清单文件数上限 |
 | `RELAY_MAX_ACTIVE_DOWNLOADS` | `64` | 同时流式读取文件的响应数上限 |
 | `RELAY_SESSION_TTL_SECONDS` | 30 天 | 会话有效期 |
@@ -127,17 +130,26 @@ chunk_mb = 4
 | `POST /v1/jobs` | 清单 → `202 {job_id,status}`；`Idempotency-Key` 按账号隔离 |
 | `GET /v1/jobs?cursor=&limit=` | 当前账号的任务按提交时间倒序，分页前排除 `removed`。首个文件路径、文件数、字节进度只统计剩余文件。返回 `next_cursor`，默认 50 条，每页最多 100 条 |
 | `GET /v1/jobs/{id}` | 状态、剩余文件的进度与可读错误。未知总长用 `null`。按原 ID 查询已移除任务仍返回 `removed` 和空文件列表 |
-| `DELETE /v1/jobs/{id}` | 清理失败任务并释放缓存引用，返回 204。已移除的任务重复删除仍返回 204。运行中、`ready` 或 `partial` 返回 409，未知或他人任务返回 404 |
+| `POST /v1/jobs/{id}/pause` | `queued`、`fetching`、`verifying` 转为 `paused`，等待写入停止后返回 204。已暂停时重复调用返回 204 |
+| `POST /v1/jobs/{id}/resume` | `paused` 转为 `queued`，返回 204。已排队、取件中或校验中时返回 204，不重复启动 |
+| `POST /v1/jobs/{id}/cancel` | 进行中或已暂停的任务转为 `canceled`，清除断点并释放缓存引用，返回 204。重复取消返回 204 |
+| `DELETE /v1/jobs/{id}` | 删除 `paused`、`canceled` 或 `failed` 任务并释放缓存引用，返回 204。已移除的任务重复删除仍返回 204 |
 | `GET /v1/jobs/{id}/manifest` | 仅 `ready`；`partial` 409、`removed` 410、失败 409 |
 | `GET /v1/files/{id}/meta` | 所属清单、相对路径、长度、SHA-256（`partial` 时仍有效） |
 | `HEAD /v1/files/{id}` | `Content-Length`、`Accept-Ranges`、强 `ETag`（引号包 SHA-256） |
 | `GET /v1/files/{id}` | 无 Range 200；单区间 206 精确 `Content-Range`；不可满足 416 `bytes */N` |
 
+任务控制与删除接口对不允许的状态返回 409，对未知或其他账号的任务返回 404。`paused` 和 `canceled` 是新增状态，旧客户端无法识别，请同时升级客户端和服务端。
+
 错误体统一为 `{"error":{"code":"…","message":"…"}}`。登录成功响应中的令牌只在创建时返回一次，数据库保存其 SHA-256 摘要。
 
 ## 可靠性与调度
 
-**服务端取件**：任务状态 `queued → fetching → verifying → ready`，不可恢复错误或重试耗尽进入 `failed` 并保留原因。每个文件写临时对象并流式计算 SHA-256；源站声明摘要时比对，已知长度时核对字节数；`fsync` 后原子改名进缓存，再以数据库事务发布就绪清单。按最终摘要复用磁盘对象，不按 URL 推测内容不变。服务重启时未完成任务重新排队，已校验文件保留，正在取的那个文件从头取。
+**服务端取件**依次经过 `queued → fetching → verifying → ready`。不可恢复错误或重试耗尽时进入 `failed` 并保留原因。服务端边写临时文件边计算 SHA-256，核对已知长度和清单指定的摘要，`fsync` 后原子改名进缓存，最后发布就绪清单。不同任务可以按摘要共享缓存对象。
+
+**暂停与继续**按整个任务生效。暂停会中断源站请求和重试等待，释放取件并发名额，保留已校验文件。对于长度已知、未压缩且有强 ETag 或清单 `sha256` 的文件，服务端将已连续写入的部分同步到磁盘，记录字节数和摘要。恢复时先从磁盘重读并校验这部分数据，再从断点发起 Range 请求。重读大文件时，进度数字可能暂时不变。源站忽略 Range、返回区间或版本不符、断点损坏或缺少安全续传条件时，服务端从头取回当前文件。签名直链过期后可能需要用新链接重新提交。
+
+**服务端重启后**，已暂停的任务保持暂停，已取消或已删除的任务不会重排。进行中的任务会自动重新排队，保留已完成文件并尝试使用上一次有效暂停断点。尚未保存断点的文件会从头取回。取消或删除会清除该任务的临时文件，其他任务仍在引用的缓存对象会保留。
 
 **本地下载**：默认每个任务 16 路并发、每段 4 MB（十进制），文件顺序处理，因此同一清单内共享这 16 路上限。所有 worker 通过有界队列把 `(偏移, 字节)` 交给唯一写入器；临时文件 `.relay-part`、位图 `.relay-part.state`、锁 `.relay-part.lock` 与目标同目录。检查点先 `fsync` 临时文件再原子替换位图；崩溃最多重下上个检查点后的分段。启动时核对清单 ID、摘要、长度、段大小与文件大小，不匹配则隔离旧进度从零开始。全部分段到齐后顺序读取临时文件校验 SHA-256，一致才在同一卷内重命名发布；目标已存在时按摘要判断跳过或报告冲突，绝不覆盖不同内容。
 

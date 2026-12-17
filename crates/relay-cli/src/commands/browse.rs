@@ -110,17 +110,35 @@ enum Choice {
     Details(usize),
     Download(usize),
     Delete(usize),
+    Control(JobControl, usize),
+}
+
+fn control_key(key: &str) -> Option<JobControl> {
+    match key {
+        "p" | "P" => Some(JobControl::Pause),
+        "r" | "R" => Some(JobControl::Resume),
+        "c" | "C" => Some(JobControl::Cancel),
+        _ => None,
+    }
 }
 
 fn row_choice(input: &str, count: usize) -> Option<Choice> {
     let input = input.trim();
-    let (action, number): (fn(usize) -> Choice, _) = match input.as_bytes().first()? {
-        b'd' | b'D' => (Choice::Delete, &input[1..]),
-        b'g' | b'G' => (Choice::Download, &input[1..]),
-        _ => (Choice::Details, input),
+    let (key, number) = if input.as_bytes().first()?.is_ascii_alphabetic() {
+        input.split_at(1)
+    } else {
+        ("", input)
     };
     let index = number.trim().parse::<usize>().ok()?.checked_sub(1)?;
-    (index < count).then(|| action(index))
+    if index >= count {
+        return None;
+    }
+    Some(match key {
+        "" => Choice::Details(index),
+        "d" | "D" => Choice::Delete(index),
+        "g" | "G" => Choice::Download(index),
+        _ => Choice::Control(control_key(key)?, index),
+    })
 }
 
 enum List<'a> {
@@ -135,8 +153,7 @@ fn choose(list: List<'_>, pages: &mut PageHistory, next: Option<String>) -> Resu
             jobs.len(),
             jobs.iter()
                 .any(|j| matches!(j.status, JobState::Ready | JobState::Partial)),
-            jobs.iter()
-                .any(|j| matches!(j.status, JobState::Failed | JobState::Removed)),
+            jobs.iter().any(|j| j.status.can_remove()),
         ),
     };
     let files = matches!(list, List::Files(_));
@@ -147,11 +164,22 @@ fn choose(list: List<'_>, pages: &mut PageHistory, next: Option<String>) -> Resu
     if download {
         actions.push("g 序号 下载");
     }
+    if let List::Jobs(jobs) = list {
+        for (action, hint) in [
+            (JobControl::Pause, "p 序号 暂停"),
+            (JobControl::Resume, "r 序号 继续"),
+            (JobControl::Cancel, "c 序号 取消"),
+        ] {
+            if jobs.iter().any(|job| action.allowed(job.status)) {
+                actions.push(hint);
+            }
+        }
+    }
     if delete {
         actions.push(if files {
             "d 序号 删除远端文件"
         } else {
-            "d 序号 清理失败记录"
+            "d 序号 删除任务记录"
         });
     }
     if files {
@@ -179,7 +207,9 @@ fn choose(list: List<'_>, pages: &mut PageHistory, next: Option<String>) -> Resu
                 pages.advance(next)?;
             }
             _ => {
-                if let Some(choice) = row_choice(&input, count) {
+                if let Some(choice) = row_choice(&input, count)
+                    .filter(|choice| !files || !matches!(choice, Choice::Control(..)))
+                {
                     return Ok(choice);
                 }
                 println!("请输入本页序号或上方列出的操作。");
@@ -220,7 +250,7 @@ pub(super) async fn menu_browse(session: &Session) -> Result<()> {
         let choice = choose(List::Files(&page.files), &mut pages, page.next_cursor)?;
         let result = match choice {
             Choice::Back => return Ok(()),
-            Choice::Reload => continue,
+            Choice::Reload | Choice::Control(..) => continue,
             Choice::Search => {
                 let text = ui::read_line("文件名或路径关键词（留空显示全部，0 取消）", None)?;
                 if text != "0" {
@@ -289,6 +319,19 @@ pub(super) async fn menu_view_job(session: &Session) -> Result<()> {
             Choice::Reload | Choice::Search => continue,
             Choice::Details(i) => job_details(session, &page.jobs[i].job_id).await,
             Choice::Delete(i) => remove_job_record(session, &page.jobs[i].job_id, false).await,
+            Choice::Control(action, i) => {
+                let job = &page.jobs[i];
+                if !action.allowed(job.status) {
+                    println!(
+                        "任务 {} 当前{}，无法{}。",
+                        job.job_id,
+                        job_state_label(job.status),
+                        action.label()
+                    );
+                    continue;
+                }
+                control_job(session, &job.job_id, action, false).await
+            }
             Choice::Download(i) => {
                 let job = &page.jobs[i];
                 if matches!(job.status, JobState::Ready | JobState::Partial) {
@@ -367,7 +410,7 @@ pub(super) async fn menu_new_download(session: &Session) -> Result<()> {
     );
     let created = submit_with_retry(&session.api, &manifest, &random_key()).await?;
     println!(
-        "任务 {} 已提交，可在「3 查看任务」跟踪进度。",
+        "任务 {} 已提交，关闭客户端后服务器仍会取件。可在「3 查看任务」查看进度、暂停或取消。",
         created.job_id
     );
     if ui::confirm("现在查看服务端取件进度？", true)? {
@@ -388,57 +431,81 @@ fn unquote(input: &str) -> &str {
     input
 }
 
-async fn job_details(session: &Session, id: &str) -> Result<()> {
-    let mut job = read_job_status(&session.api, id).await?;
-    print_job_details(&job);
-    if !job.status.is_terminal() {
-        println!("正在跟踪服务端取件。按回车返回，服务器上的任务会继续运行。");
-        let bar = fetch_progress_bar();
-        // Drain this same input read on completion so it cannot consume the next choice.
-        let mut back = tokio::task::spawn_blocking(ui::wait_for_enter);
-        let result = tokio::select! {
-            biased;
-            input = &mut back => {
-                bar.finish_and_clear();
-                input??;
-                return Ok(());
-            }
-            result = track_job(&session.api, job, &bar) => result,
-        };
-        bar.finish_and_clear();
-        match result {
-            Ok(done) => {
-                job = done;
-                print_job_details(&job);
-                println!("按回车继续。");
-            }
-            Err(error) => {
-                eprintln!("实时跟踪中断：{error:#}。按回车返回。");
-                back.await??;
-                return Ok(());
-            }
-        }
-        back.await??;
-    }
-    let prompt = match job.status {
+fn detail_prompt(state: JobState) -> &'static str {
+    match state {
         JobState::Ready => "1) 下载整个任务  0) 返回",
         JobState::Partial => "1) 下载剩余文件  0) 返回",
-        JobState::Failed => "d) 清理失败记录  0) 返回",
-        _ => return Ok(()),
+        JobState::Paused => "r) 继续  c) 取消任务  d) 删除任务记录  0) 返回",
+        JobState::Failed | JobState::Canceled | JobState::Removed => "d) 删除任务记录  0) 返回",
+        JobState::Queued | JobState::Fetching | JobState::Verifying => {
+            "正在跟踪服务端取件。输入 p 暂停、c 取消任务，按回车确认输入。\n直接按回车只返回上级菜单。关闭客户端后，服务器仍会继续取件。"
+        }
+    }
+}
+
+async fn detail_input(api: &ApiClient, job: &mut JobStatusResponse) -> Result<String> {
+    let prompt = detail_prompt(job.status);
+    if !job.status.is_active() {
+        return ui::read_line(prompt, Some("0"));
+    }
+    println!("{prompt}");
+    let bar = fetch_progress_bar();
+    let mut line = tokio::task::spawn_blocking(ui::read_input);
+    let result = tokio::select! {
+        biased;
+        input = &mut line => {
+            bar.finish_and_clear();
+            return input?;
+        }
+        result = track_job(api, job, &bar) => result,
     };
+    bar.finish_and_clear();
+    // A blocking stdin read cannot be aborted. Reuse it for the new prompt so
+    // it never consumes a later confirmation or a choice from the parent menu.
+    if let Err(error) = result {
+        eprintln!("实时跟踪中断：{error:#}。按回车返回。");
+        line.await??;
+        return Ok(String::new());
+    }
+    print_job_details(job);
+    println!("{}  [回车返回]", detail_prompt(job.status));
+    line.await?
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DetailChoice {
+    Back,
+    Control(JobControl),
+    Download,
+    Delete,
+}
+
+fn detail_choice(input: &str, state: JobState) -> Option<DetailChoice> {
+    match input.trim().to_ascii_lowercase().as_str() {
+        "" | "0" | "q" => Some(DetailChoice::Back),
+        "d" if state.can_remove() => Some(DetailChoice::Delete),
+        "1" | "g" if matches!(state, JobState::Ready | JobState::Partial) => {
+            Some(DetailChoice::Download)
+        }
+        key => control_key(key)
+            .filter(|action| action.allowed(state))
+            .map(DetailChoice::Control),
+    }
+}
+
+async fn job_details(session: &Session, id: &str) -> Result<()> {
     loop {
-        match ui::read_line(prompt, Some("0"))?
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "0" | "q" => return Ok(()),
-            "d" if job.status == JobState::Failed => {
-                return remove_job_record(session, id, false).await
-            }
-            "1" | "g" if matches!(job.status, JobState::Ready | JobState::Partial) => {
+        let mut job = read_job_status(&session.api, id).await?;
+        print_job_details(&job);
+        let input = detail_input(&session.api, &mut job).await?;
+        match detail_choice(&input, job.status) {
+            Some(DetailChoice::Back) => return Ok(()),
+            Some(DetailChoice::Delete) => return remove_job_record(session, id, false).await,
+            Some(DetailChoice::Download) => {
                 return menu_download(session, id, &format!("共 {} 个文件", job.files.len())).await;
             }
-            _ => println!("请选择上方列出的操作。"),
+            Some(DetailChoice::Control(action)) => control_job(session, id, action, false).await?,
+            None => println!("请选择上方列出的操作。"),
         }
     }
 }
@@ -463,8 +530,63 @@ mod tests {
         assert_eq!(row_choice("d 2", 2), Some(Choice::Delete(1)));
         assert_eq!(row_choice("D1", 2), Some(Choice::Delete(0)));
         assert_eq!(row_choice("g 1", 2), Some(Choice::Download(0)));
-        for invalid in ["d", "d 0", "d 3", "d 1 2", "d j_4", "g0", "3", "中文"] {
+        assert_eq!(
+            row_choice("p 2", 2),
+            Some(Choice::Control(JobControl::Pause, 1))
+        );
+        assert_eq!(
+            row_choice("R1", 2),
+            Some(Choice::Control(JobControl::Resume, 0))
+        );
+        assert_eq!(
+            row_choice(" c  1 ", 2),
+            Some(Choice::Control(JobControl::Cancel, 0))
+        );
+        for invalid in [
+            "p", "r", "c", "c 0", "r 3", "p j_2", "c 1 2", "d", "d 0", "d 3", "d 1 2", "d j_4",
+            "g0", "3", "中文",
+        ] {
             assert_eq!(row_choice(invalid, 2), None);
+        }
+    }
+
+    #[test]
+    fn tracking_only_controls_active_jobs_on_explicit_input() {
+        use DetailChoice::*;
+        use JobControl::*;
+        for state in [JobState::Queued, JobState::Fetching, JobState::Verifying] {
+            assert_eq!(detail_choice("\n", state), Some(Back));
+            assert_eq!(detail_choice("P", state), Some(Control(Pause)));
+            assert_eq!(detail_choice("c", state), Some(Control(Cancel)));
+            for input in ["r", "d", "p 2", "g"] {
+                assert_eq!(detail_choice(input, state), None);
+            }
+        }
+        assert_eq!(detail_choice("r", JobState::Paused), Some(Control(Resume)));
+        assert_eq!(detail_choice("c", JobState::Paused), Some(Control(Cancel)));
+        for state in [
+            JobState::Paused,
+            JobState::Canceled,
+            JobState::Failed,
+            JobState::Removed,
+        ] {
+            assert_eq!(detail_choice("d", state), Some(Delete));
+            assert_eq!(detail_choice("g", state), None);
+        }
+        for state in [JobState::Ready, JobState::Partial] {
+            assert_eq!(detail_choice("1", state), Some(Download));
+            assert_eq!(detail_choice("d", state), None);
+        }
+        for state in [
+            JobState::Ready,
+            JobState::Partial,
+            JobState::Canceled,
+            JobState::Failed,
+            JobState::Removed,
+        ] {
+            for input in ["p", "r", "c"] {
+                assert_eq!(detail_choice(input, state), None);
+            }
         }
     }
 

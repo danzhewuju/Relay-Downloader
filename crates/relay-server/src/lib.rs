@@ -35,7 +35,7 @@ pub struct AppState {
     pub storage: Storage,
     pub queue: mpsc::Sender<i64>,
     pub read_counts: Mutex<HashMap<i64, usize>>,
-    pub in_flight: Mutex<HashSet<i64>>,
+    pub(crate) fetch_controls: fetch::Controls,
     pub fetch_semaphore: Arc<Semaphore>,
     pub download_semaphore: Arc<Semaphore>,
     pub packages: Option<packages::PackageStore>,
@@ -118,14 +118,14 @@ impl Drop for ReadGuard {
 pub async fn build_state(cfg: Config) -> anyhow::Result<Arc<AppState>> {
     std::fs::create_dir_all(&cfg.data_dir)?;
     let storage = Storage::new(&cfg.data_dir)?;
+    let db = Database::open(cfg.db_path())?;
     let removed = storage
-        .cleanup_tmp(Duration::from_secs(24 * 60 * 60))
+        .cleanup_tmp(Duration::from_secs(24 * 60 * 60), &db.checkpoint_jobs()?)
         .unwrap_or(0);
     if removed > 0 {
         tracing::info!(removed, "removed abandoned temporary fetch files");
     }
 
-    let db = Database::open(cfg.db_path())?;
     let packages = match cfg.package_dir.clone() {
         Some(root) => Some(packages::PackageStore::new(&root)?),
         None => None,
@@ -140,7 +140,7 @@ pub async fn build_state(cfg: Config) -> anyhow::Result<Arc<AppState>> {
         storage,
         queue,
         read_counts: Mutex::new(HashMap::new()),
-        in_flight: Mutex::new(HashSet::new()),
+        fetch_controls: fetch::Controls::default(),
         login_limiter: LoginLimiter::new(),
         started_at: Instant::now(),
     });

@@ -1,5 +1,6 @@
 //! Cache-directory layout and the atomic rename that publishes a blob.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -48,6 +49,18 @@ impl Storage {
         self.tmp_dir.join(format!("{}.part", uuid::Uuid::new_v4()))
     }
 
+    /// A job has one sequential writer, even when it uses parallel Range requests.
+    pub fn partial_path(&self, job_id: i64) -> PathBuf {
+        self.tmp_dir.join(format!("job-{job_id}.part"))
+    }
+
+    pub fn discard_partial(&self, job_id: i64) -> io::Result<()> {
+        match fs::remove_file(self.partial_path(job_id)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        }
+    }
+
     /// Move a fully written and fsynced temporary object into the cache. If the
     /// same digest is already cached the temporary file is discarded.
     pub fn install_blob(&self, temp: &Path, sha256_hex: &str) -> io::Result<InstallOutcome> {
@@ -71,13 +84,29 @@ impl Storage {
     }
 
     /// Remove abandoned temporary files from crashed fetches.
-    pub fn cleanup_tmp(&self, older_than: Duration) -> io::Result<usize> {
+    pub fn cleanup_tmp(
+        &self,
+        older_than: Duration,
+        checkpoints: &HashSet<i64>,
+    ) -> io::Result<usize> {
         let mut removed = 0;
         let now = SystemTime::now();
         for entry in fs::read_dir(&self.tmp_dir)? {
             let entry = entry?;
             let path = entry.path();
             if !path.is_file() {
+                continue;
+            }
+            let job = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|name| {
+                    name.strip_prefix("job-")?
+                        .strip_suffix(".part")?
+                        .parse::<i64>()
+                        .ok()
+                });
+            if job.is_some_and(|id| checkpoints.contains(&id)) {
                 continue;
             }
             let modified = entry.metadata().and_then(|m| m.modified());
@@ -88,7 +117,7 @@ impl Storage {
                     .unwrap_or(false),
                 Err(_) => true,
             };
-            if stale && fs::remove_file(&path).is_ok() {
+            if (job.is_some() || stale) && fs::remove_file(&path).is_ok() {
                 removed += 1;
             }
         }

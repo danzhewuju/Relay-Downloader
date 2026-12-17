@@ -30,7 +30,7 @@ use tokio::io::SeekFrom;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, ReadBuf};
 
 use crate::auth::{self, AuthUser};
-use crate::db::{DbResult, DeleteJobOutcome, DeleteOutcome};
+use crate::db::{ControlOutcome, DbResult, DeleteJobOutcome, DeleteOutcome, JobAction};
 use crate::error::ApiError;
 use crate::AppState;
 
@@ -48,6 +48,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/files/:file_id/meta", get(file_meta))
         .route("/v1/jobs", get(list_jobs).post(create_job))
         .route("/v1/jobs/:job_id", get(job_status).delete(delete_job))
+        .route("/v1/jobs/:job_id/:action", post(control_job))
         .route("/v1/jobs/:job_id/manifest", get(job_manifest))
         .layer(DefaultBodyLimit::max(4 * 1024 * 1024))
         .layer(tower_http::trace::TraceLayer::new_for_http())
@@ -293,21 +294,29 @@ async fn create_job(
     let db = state.db.clone();
     let user_id = user.user_id;
     let key = idempotency_key.clone();
-    let outcome =
-        db_call(move || db.create_job(user_id, &files, &fingerprint, key.as_deref(), now()))
-            .await?;
+    // Enqueue in the same detached task as the insert. Disconnecting while the
+    // insert commits must not leave a queued job waiting for a server restart.
+    let queue_state = state.clone();
+    let outcome = tokio::spawn(async move {
+        let outcome =
+            db_call(move || db.create_job(user_id, &files, &fingerprint, key.as_deref(), now()))
+                .await?;
+        if let crate::db::CreateJobOutcome::Created(job) = outcome {
+            queue_state.enqueue(job);
+        }
+        Ok::<_, ApiError>(outcome)
+    })
+    .await
+    .map_err(ApiError::internal)??;
 
     match outcome {
-        crate::db::CreateJobOutcome::Created(job) => {
-            state.enqueue(job);
-            Ok((
-                StatusCode::ACCEPTED,
-                Json(JobCreatedResponse {
-                    job_id: format_job_id(job),
-                    status: JobState::Queued,
-                }),
-            ))
-        }
+        crate::db::CreateJobOutcome::Created(job) => Ok((
+            StatusCode::ACCEPTED,
+            Json(JobCreatedResponse {
+                job_id: format_job_id(job),
+                status: JobState::Queued,
+            }),
+        )),
         crate::db::CreateJobOutcome::Existing(job) => {
             let db = state.db.clone();
             let existing = db_call(move || db.get_job(user_id, job)).await?;
@@ -369,6 +378,59 @@ async fn list_jobs(
     Ok(Json(JobListResponse { jobs, next_cursor }))
 }
 
+async fn control_job(
+    State(state): State<Arc<AppState>>,
+    user: AuthUser,
+    Path((raw_job_id, action)): Path<(String, String)>,
+) -> Result<StatusCode, ApiError> {
+    let job_id = parse_job_id(&raw_job_id).ok_or_else(|| ApiError::not_found("任务不存在"))?;
+    let action = match action.as_str() {
+        "pause" => JobAction::Pause,
+        "resume" => JobAction::Resume,
+        "cancel" => JobAction::Cancel,
+        _ => return Err(ApiError::not_found("接口不存在")),
+    };
+    // Once signaled, finish the transition even if the caller closes the CLI.
+    tokio::spawn(async move {
+        let user_id = user.user_id;
+        let slot = state.fetch_controls.slot(job_id);
+        let writer = slot.lock().await;
+        if let Some(signal) = writer.as_ref().filter(|_| action != JobAction::Resume) {
+            let db = state.db.clone();
+            let job = db_call(move || db.get_job(user_id, job_id))
+                .await?
+                .ok_or_else(|| ApiError::not_found("任务不存在"))?;
+            if JobState::from_db(&job.status).is_some_and(JobState::is_active) {
+                let _ = signal.send(Some(action));
+                signal.closed().await;
+            }
+        }
+        let db = state.db.clone();
+        let outcome = db_call(move || db.control_job(user_id, job_id, action, now())).await?;
+        match outcome {
+            ControlOutcome::NotFound => return Err(ApiError::not_found("任务不存在")),
+            ControlOutcome::Conflict => {
+                return Err(ApiError::conflict(
+                    error_codes::JOB_STATE_CONFLICT,
+                    match action {
+                        JobAction::Pause => "只能暂停排队或正在取件、校验的任务",
+                        JobAction::Resume => "只能继续已暂停的任务",
+                        JobAction::Cancel => "只能取消尚未完成或已暂停的任务",
+                    },
+                ))
+            }
+            ControlOutcome::Changed if action == JobAction::Resume => state.enqueue(job_id),
+            _ => (),
+        }
+        if action == JobAction::Cancel {
+            state.storage.discard_partial(job_id)?;
+        }
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+    .map_err(ApiError::internal)?
+}
+
 async fn delete_job(
     State(state): State<Arc<AppState>>,
     user: AuthUser,
@@ -377,11 +439,24 @@ async fn delete_job(
     let job_id = parse_job_id(&raw_job_id).ok_or_else(|| ApiError::not_found("任务不存在"))?;
     let db = state.db.clone();
     let user_id = user.user_id;
-    match db_call(move || db.delete_job(user_id, job_id, now())).await? {
+    let storage = state.storage.clone();
+    let outcome = tokio::task::spawn_blocking(move || {
+        let outcome = db.delete_job(user_id, job_id, now())?;
+        if matches!(
+            outcome,
+            DeleteJobOutcome::Deleted | DeleteJobOutcome::AlreadyDeleted
+        ) {
+            storage.discard_partial(job_id)?;
+        }
+        Ok::<_, ApiError>(outcome)
+    })
+    .await
+    .map_err(ApiError::internal)??;
+    match outcome {
         DeleteJobOutcome::NotFound => Err(ApiError::not_found("任务不存在")),
         DeleteJobOutcome::NotRemovable => Err(ApiError::conflict(
             error_codes::JOB_NOT_REMOVABLE,
-            "只能清理失败或文件已全部删除的任务记录",
+            "只能删除已暂停、已取消或失败的任务。运行中的任务请先暂停或取消。",
         )),
         DeleteJobOutcome::AlreadyDeleted => Ok(StatusCode::NO_CONTENT),
         DeleteJobOutcome::Deleted => {
@@ -482,6 +557,18 @@ async fn job_manifest(
         "failed" => {
             let message = job.error.unwrap_or_else(|| String::from("服务端取件失败"));
             return Err(ApiError::conflict(error_codes::JOB_FAILED, message));
+        }
+        "paused" => {
+            return Err(ApiError::conflict(
+                error_codes::JOB_NOT_READY,
+                "任务已暂停，请先继续取件",
+            ))
+        }
+        "canceled" => {
+            return Err(ApiError::conflict(
+                error_codes::JOB_NOT_READY,
+                "任务已取消，请重新提交",
+            ))
         }
         _ => {
             return Err(ApiError::conflict(

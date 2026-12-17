@@ -1,4 +1,4 @@
-//! High-level commands: login, submit, list, download, delete, status, config,
+//! High-level commands: login, submit, list, control, download, delete, status, config,
 //! and the interactive menu. Every command resolves configuration first and
 //! never writes session tokens into TOML.
 
@@ -49,6 +49,16 @@ pub enum Action {
         limit: u32,
         all: bool,
     },
+    Pause {
+        id: String,
+    },
+    Resume {
+        id: String,
+    },
+    Cancel {
+        id: String,
+        yes: bool,
+    },
     Ls {
         query: Option<String>,
         limit: u32,
@@ -86,6 +96,9 @@ pub async fn run(action: Action, globals: Globals) -> Result<i32> {
             wait,
         } => pull(&globals, &source, manifest, path.as_deref(), wait).await,
         Action::Jobs { limit, all } => jobs(&globals, limit, all).await,
+        Action::Pause { id } => control(&globals, &id, JobControl::Pause, false).await,
+        Action::Resume { id } => control(&globals, &id, JobControl::Resume, false).await,
+        Action::Cancel { id, yes } => control(&globals, &id, JobControl::Cancel, yes).await,
         Action::Ls { query, limit, all } => ls(&globals, query, limit, all).await,
         Action::Get {
             ids,
@@ -392,6 +405,8 @@ fn job_state_label(state: JobState) -> &'static str {
         JobState::Queued => "排队中",
         JobState::Fetching => "服务端取件中",
         JobState::Verifying => "校验缓存中",
+        JobState::Paused => "已暂停",
+        JobState::Canceled => "已取消",
         JobState::Ready => "可下载",
         JobState::Failed => "失败",
         JobState::Partial => "部分文件已删除",
@@ -488,14 +503,14 @@ async fn read_job_status(api: &ApiClient, id: &str) -> Result<JobStatusResponse>
 
 async fn track_job(
     api: &ApiClient,
-    mut status: JobStatusResponse,
+    status: &mut JobStatusResponse,
     bar: &ProgressBar,
-) -> Result<JobStatusResponse> {
+) -> Result<()> {
     let mut speed_meter = FetchSpeed::default();
     let mut last_line = String::new();
-    while !status.status.is_terminal() {
+    while status.status.is_active() {
         let speed = speed_meter.sample(Instant::now(), status.bytes_done, status.status);
-        let line = fetch_progress_line(&status, speed);
+        let line = fetch_progress_line(status, speed);
         if !bar.is_hidden() {
             bar.set_message(line);
             bar.tick();
@@ -504,17 +519,18 @@ async fn track_job(
             last_line = line;
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
-        status = read_job_status(api, &status.job_id).await?;
+        *status = read_job_status(api, &status.job_id).await?;
     }
-    Ok(status)
+    Ok(())
 }
 
 async fn watch_job(api: &ApiClient, job_id: &str) -> Result<JobStatusResponse> {
-    let status = read_job_status(api, job_id).await?;
+    let mut status = read_job_status(api, job_id).await?;
     let bar = fetch_progress_bar();
-    let result = track_job(api, status, &bar).await;
+    let result = track_job(api, &mut status, &bar).await;
     bar.finish_and_clear();
-    result
+    result?;
+    Ok(status)
 }
 
 async fn show_status(api: &ApiClient, id: &str, watch: bool) -> Result<i32> {
@@ -525,7 +541,7 @@ async fn show_status(api: &ApiClient, id: &str, watch: bool) -> Result<i32> {
     };
     print_job_details(&status);
     Ok(i32::from(
-        watch && matches!(status.status, JobState::Failed | JobState::Removed),
+        watch && !matches!(status.status, JobState::Ready | JobState::Partial),
     ))
 }
 
@@ -533,6 +549,8 @@ async fn wait_job_ready(api: &ApiClient, job_id: &str) -> Result<JobStatusRespon
     let status = watch_job(api, job_id).await?;
     match status.status {
         JobState::Ready | JobState::Partial => Ok(status),
+        JobState::Paused => bail!("任务 {job_id} 已暂停，请运行 relay resume {job_id} 继续取件。"),
+        JobState::Canceled => bail!("任务 {job_id} 已取消，无法恢复。如需下载，请重新提交任务。"),
         JobState::Removed => bail!("任务的全部文件已被删除，无法下载"),
         _ => bail!(
             "服务端取件失败：{}",
@@ -866,17 +884,102 @@ async fn get(
 }
 
 // ---------------------------------------------------------------------------
+// Remote job control
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JobControl {
+    Pause,
+    Resume,
+    Cancel,
+}
+
+impl JobControl {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Pause => "暂停",
+            Self::Resume => "继续",
+            Self::Cancel => "取消",
+        }
+    }
+
+    fn allowed(self, state: JobState) -> bool {
+        match self {
+            Self::Pause => state.is_active(),
+            Self::Resume => state == JobState::Paused,
+            Self::Cancel => state.is_active() || state == JobState::Paused,
+        }
+    }
+}
+
+fn validate_job_id(id: &str) -> Result<()> {
+    if parse_job_id(id).is_none() {
+        bail!("请提供任务 ID（j_…），运行 relay jobs 可查看任务列表。");
+    }
+    Ok(())
+}
+
+async fn control(globals: &Globals, id: &str, action: JobControl, yes: bool) -> Result<i32> {
+    validate_job_id(id)?;
+    let interactive = ui::is_interactive_terminal();
+    if action == JobControl::Cancel && !yes && !interactive {
+        bail!("非交互终端取消任务必须同时加 -y 或 --yes");
+    }
+    let session = Session::open(globals, interactive).await?;
+    control_job(&session, id, action, yes).await?;
+    Ok(0)
+}
+
+async fn control_job(session: &Session, id: &str, action: JobControl, yes: bool) -> Result<()> {
+    if action == JobControl::Cancel && !yes {
+        println!(
+            "服务器：{}  账号：{}",
+            session.api.server(),
+            session.config.username
+        );
+        if !ui::confirm(
+            &format!("确认取消任务 {id}？服务器将清理该任务已缓存的未发布文件和断点，保留已取消记录及本地副本。取消后无法恢复。"),
+            false,
+        )? {
+            println!("未取消任务 {id}。");
+            return Ok(());
+        }
+    }
+    let result = match action {
+        JobControl::Pause => session.api.pause_job(id).await,
+        JobControl::Resume => session.api.resume_job(id).await,
+        JobControl::Cancel => session.api.cancel_job(id).await,
+    };
+    if let Err(error) = result {
+        if error.status == Some(StatusCode::METHOD_NOT_ALLOWED)
+            || error.is_code(StatusCode::NOT_FOUND, "http_error")
+            || (error.is_code(StatusCode::NOT_FOUND, "not_found") && error.message == "接口不存在")
+        {
+            bail!("当前服务器不支持{}任务，请升级服务端。", action.label());
+        }
+        return Err(error).with_context(|| format!("{}任务 {id} 失败", action.label()));
+    }
+    match action {
+        JobControl::Pause => println!("任务 {id} 已暂停。运行 relay resume {id} 可继续取件。"),
+        JobControl::Resume => {
+            println!("任务 {id} 已恢复取件。已完成文件会保留，源站不支持安全续传时会重下当前文件。")
+        }
+        JobControl::Cancel => println!("任务 {id} 已取消，无法恢复。可用 relay rm {id} 删除记录。"),
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // rm
 // ---------------------------------------------------------------------------
 
 async fn remove_job_record(session: &Session, id: &str, yes: bool) -> Result<()> {
     let job = read_job_status(&session.api, id).await?;
-    match job.status {
-        JobState::Failed | JobState::Removed => {}
-        JobState::Ready | JobState::Partial => {
-            bail!("任务仍有远端文件，请按文件 ID 删除。删完最后一个文件后，任务会自动移出列表。")
+    if !job.status.can_remove() {
+        if job.status.is_active() {
+            bail!("任务仍在进行中，请先暂停或取消任务，再删除记录。")
         }
-        _ => bail!("任务仍在进行中，无法删除记录。"),
+        bail!("任务仍有远端文件，请按文件 ID 删除。删完最后一个文件后，任务会自动移出列表。")
     }
     println!(
         "服务器：{}  账号：{}",
@@ -889,7 +992,7 @@ async fn remove_job_record(session: &Session, id: &str, yes: bool) -> Result<()>
             bail!("非交互终端删除必须同时加 --yes");
         }
         if !ui::confirm(
-            &format!("确认删除任务 {id} 的记录并清理其远端缓存？本地副本会保留。"),
+            &format!("确认删除任务 {id} 的记录及远端缓存和断点？删除后无法恢复，本地副本会保留。"),
             false,
         )? {
             println!("已取消。");
@@ -908,11 +1011,13 @@ async fn remove_job_record(session: &Session, id: &str, yes: bool) -> Result<()>
 
 async fn rm(globals: &Globals, ids: Vec<String>, yes: bool) -> Result<i32> {
     if ids.is_empty() {
-        bail!("请指定文件 ID（f_…）或单个失败任务 ID（j_…）");
+        bail!("请指定文件 ID（f_…）或单个已暂停、已取消或失败的任务 ID（j_…）");
     }
     let single_job = ids.len() == 1 && parse_job_id(&ids[0]).is_some();
     if !single_job && ids.iter().any(|id| parse_file_id(id).is_none()) {
-        bail!("请指定一个或多个文件 ID（f_…），或单独指定一个失败任务 ID（j_…）。");
+        bail!(
+            "请指定一个或多个文件 ID（f_…），或单独指定一个已暂停、已取消或失败的任务 ID（j_…）。"
+        );
     }
     if !yes && !ui::is_interactive_terminal() {
         bail!("非交互终端删除必须同时加 --yes");
@@ -1013,9 +1118,7 @@ async fn remove_files(session: &Session, ids: &[String], yes: bool) -> Result<i3
 // ---------------------------------------------------------------------------
 
 async fn status(globals: &Globals, id: &str, watch: bool) -> Result<i32> {
-    if parse_job_id(id).is_none() {
-        bail!("请提供任务 ID（j_…），运行 relay jobs 可查看任务列表。");
-    }
+    validate_job_id(id)?;
     let session = Session::open(globals, ui::is_interactive_terminal()).await?;
     show_status(&session.api, id, watch).await
 }
@@ -1027,6 +1130,11 @@ fn print_job_details(status: &JobStatusResponse) {
         job_state_label(status.status),
         format_job_bytes(status.bytes_done, status.bytes_total)
     );
+    if status.status == JobState::Paused {
+        println!("运行 relay resume {} 可继续取件。已完成文件会保留，源站不支持安全续传时会重下当前文件。", status.job_id);
+    } else if status.status == JobState::Canceled {
+        println!("任务已取消，无法恢复。如需下载，请重新提交任务。");
+    }
     if let Some(error) = &status.error {
         println!("错误：{error}");
     }
@@ -1046,6 +1154,8 @@ fn print_job_details(status: &JobStatusResponse) {
                 match file.status {
                     JobFileState::Pending => "等待",
                     JobFileState::Fetching => "取件中",
+                    JobFileState::Paused => "已暂停",
+                    JobFileState::Canceled => "已取消",
                     JobFileState::Done => "完成",
                     JobFileState::Failed => "失败",
                 }
@@ -1239,14 +1349,24 @@ async fn menu_loop(mut session: Session, globals: &Globals) -> Result<i32> {
 fn print_shortcuts() {
     println!("\n列表操作");
     println!("  序号 查看详情    g 序号 下载    d 序号 删除    s 筛选文件");
+    println!("  任务列表中可用 p 序号 暂停    r 序号 继续    c 序号 取消");
     println!("  p 上一页    n 下一页    h 首页    r 刷新当前页    0 返回");
+    println!("\n任务详情");
+    println!("  p 暂停    r 继续    c 取消    d 删除    输入后按回车");
+    println!("  跟踪时直接按回车只会返回。关闭客户端后，服务端仍会继续取件。");
+    println!("  取消会清除未发布的缓存文件和断点，保留已取消记录及本地副本，无法恢复。");
+    println!("  取消和删除默认不执行。");
     println!("\n终端命令（将示例 ID 换成实际值）");
     println!("  relay pull <URL> [--wait]    提交下载，可等待取件完成");
     println!("  relay jobs [--all]           查看任务");
     println!("  relay status j_1 --watch     跟踪任务进度");
+    println!("  relay pause j_1              暂停服务端取件");
+    println!("  relay resume j_1             继续已暂停的任务");
+    println!("  relay cancel j_1             取消活动或已暂停的任务");
     println!("  relay ls [关键词] [--all]    浏览远端文件");
     println!("  relay get j_1 或 relay get f_1    下载任务或单个文件");
-    println!("  relay rm f_1 或 relay rm j_1      删除远端文件或失败任务记录");
+    println!("  relay rm f_1 或 relay rm j_1      删除远端文件或已暂停、已取消、失败的任务记录");
+    println!("  非交互模式下，cancel 和 rm 必须加 -y 或 --yes 确认。");
 }
 
 #[cfg(test)]

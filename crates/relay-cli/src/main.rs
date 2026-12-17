@@ -20,6 +20,8 @@ use relay_cli::commands::{self, Action, Globals};
   relay get j_1
 
 pull 让服务器从源站取回文件，get 才会下载到本机。请用实际的任务 ID 替换 j_1。
+关闭客户端后，服务器仍会继续取件。可用 relay pause j_1 暂停，relay resume j_1 继续。
+relay cancel j_1 会清除未发布的缓存文件和断点，保留已取消记录，无法恢复。用 relay rm j_1 删除记录。
 用 relay ls 查看可下载的文件 ID，或用 relay <子命令> --help 查看详细用法。"
 )]
 struct Cli {
@@ -56,7 +58,7 @@ enum Command {
         /// 指定单个 URL 对应的相对文件路径，例如 weights/model.gguf
         #[arg(long, conflicts_with = "manifest", value_name = "相对路径")]
         path: Option<String>,
-        /// 等待服务端取件完成后退出，下载到本机请另用 relay get
+        /// 等待取件完成，暂停或取消时返回 1。下载到本机请另用 relay get
         #[arg(long)]
         wait: bool,
     },
@@ -73,9 +75,27 @@ enum Command {
     Status {
         /// 任务 ID（j_…）
         id: String,
-        /// 持续跟踪，任务失败或已移除时返回 1。Ctrl+C 只退出跟踪
+        /// 持续跟踪，任务暂停、取消、失败或已移除时返回 1。Ctrl+C 只退出跟踪
         #[arg(long)]
         watch: bool,
+    },
+    /// 暂停服务端取件，保留断点和已完成文件
+    Pause {
+        /// 任务 ID（j_…）
+        id: String,
+    },
+    /// 继续已暂停的任务。源站不支持安全续传时会重下当前文件
+    Resume {
+        /// 任务 ID（j_…）
+        id: String,
+    },
+    /// 取消取件，清除未发布的缓存文件和断点，保留已取消记录及本地副本，无法恢复
+    Cancel {
+        /// 活动或已暂停的任务 ID（j_…）
+        id: String,
+        /// 确认取消，非交互模式必须指定
+        #[arg(short, long)]
+        yes: bool,
     },
     /// 列出当前账号已发布的远端文件
     Ls {
@@ -106,13 +126,13 @@ enum Command {
         #[arg(long)]
         force_lock: bool,
     },
-    /// 删除远端文件或清理失败任务记录（保留本地副本）
+    /// 删除远端文件或已暂停、已取消、失败的任务记录及缓存，保留本地副本
     Rm {
-        /// 一个或多个文件 ID（f_…），或单个失败任务 ID（j_…）
+        /// 一个或多个文件 ID（f_…），或单个可删除的任务 ID（j_…）
         #[arg(required = true, value_name = "ID")]
         ids: Vec<String>,
-        /// 非交互模式必须显式确认
-        #[arg(long)]
+        /// 确认删除，非交互模式必须指定
+        #[arg(short, long)]
         yes: bool,
     },
     /// 显示或交互修改配置
@@ -140,6 +160,9 @@ impl From<Command> for Action {
                 wait,
             },
             Command::Jobs { limit, all } => Action::Jobs { limit, all },
+            Command::Pause { id } => Action::Pause { id },
+            Command::Resume { id } => Action::Resume { id },
+            Command::Cancel { id, yes } => Action::Cancel { id, yes },
             Command::Ls { q, limit, all } => Action::Ls {
                 query: q,
                 limit,
@@ -220,8 +243,39 @@ mod tests {
     }
 
     #[test]
+    fn job_control_accepts_one_job_and_requires_explicit_yes_flags() {
+        let action =
+            |args: &[&str]| Action::from(Cli::try_parse_from(args).unwrap().command.unwrap());
+        assert!(
+            matches!(action(&["relay", "pause", "j_10"]), Action::Pause { id } if id == "j_10")
+        );
+        assert!(
+            matches!(action(&["relay", "resume", "j_10"]), Action::Resume { id } if id == "j_10")
+        );
+        for flag in ["-y", "--yes"] {
+            assert!(
+                matches!(action(&["relay", "cancel", "j_10", flag]), Action::Cancel { id, yes: true } if id == "j_10")
+            );
+            assert!(
+                matches!(action(&["relay", "rm", flag, "j_10"]), Action::Rm { ids, yes: true } if ids == ["j_10"])
+            );
+        }
+        assert!(matches!(
+            action(&["relay", "cancel", "j_10"]),
+            Action::Cancel { yes: false, .. }
+        ));
+        assert!(matches!(
+            action(&["relay", "rm", "j_10"]),
+            Action::Rm { yes: false, .. }
+        ));
+        for command in ["pause", "resume", "cancel"] {
+            assert!(Cli::try_parse_from(["relay", command, "j_10", "j_11"]).is_err());
+        }
+    }
+
+    #[test]
     fn rejects_missing_ids_conflicting_source_options_and_invalid_limits() {
-        for command in ["get", "rm"] {
+        for command in ["get", "pause", "resume", "cancel", "rm"] {
             let err = Cli::try_parse_from(["relay", command]).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::MissingRequiredArgument);
         }

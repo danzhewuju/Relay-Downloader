@@ -267,6 +267,26 @@ impl ApiClient {
         self.send_json(request).await
     }
 
+    async fn post_job_action(&self, job_id: &str, action: &str) -> Result<(), ApiError> {
+        let request = self
+            .client
+            .post(self.endpoint(&format!("/v1/jobs/{job_id}/{action}")));
+        self.send(request).await?;
+        Ok(())
+    }
+
+    pub async fn pause_job(&self, job_id: &str) -> Result<(), ApiError> {
+        self.post_job_action(job_id, "pause").await
+    }
+
+    pub async fn resume_job(&self, job_id: &str) -> Result<(), ApiError> {
+        self.post_job_action(job_id, "resume").await
+    }
+
+    pub async fn cancel_job(&self, job_id: &str) -> Result<(), ApiError> {
+        self.post_job_action(job_id, "cancel").await
+    }
+
     pub async fn delete_job(&self, job_id: &str) -> Result<(), ApiError> {
         let request = self
             .client

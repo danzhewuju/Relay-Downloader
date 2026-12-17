@@ -1,10 +1,13 @@
 //! Upstream fetcher: policy-checked HTTP(S) reads, streaming SHA-256, retry
 //! with backoff, and the atomic publish of a fully verified job manifest.
 
+mod control;
 mod ranges;
+pub(crate) use control::Controls;
+use control::Stop;
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -14,11 +17,11 @@ use relay_protocol::manifest_id;
 use reqwest::header::{HeaderMap, ACCEPT_ENCODING, LOCATION, RETRY_AFTER};
 use reqwest::{Client, Response, StatusCode, Url};
 use sha2::{Digest, Sha256};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 
 use crate::config::Config;
-use crate::db::{DbResult, JobFileRow};
+use crate::db::{Checkpoint, DbResult, JobFileRow};
 use crate::storage::Storage;
 use crate::AppState;
 
@@ -35,6 +38,7 @@ enum FetchError {
     Permanent(String),
     Quota(String),
     RangeUnsupported(&'static str),
+    Stopped,
 }
 
 impl FetchError {
@@ -49,6 +53,10 @@ impl FetchError {
         Self::Permanent(message.into())
     }
 
+    fn permanent_io(error: std::io::Error) -> Self {
+        Self::permanent(format!("操作取件临时文件失败：{error}"))
+    }
+
     fn quota(message: impl Into<String>) -> Self {
         Self::Quota(message.into())
     }
@@ -60,6 +68,7 @@ impl std::fmt::Display for FetchError {
             FetchError::Transient { message, .. } => f.write_str(message),
             FetchError::Permanent(message) | FetchError::Quota(message) => f.write_str(message),
             FetchError::RangeUnsupported(reason) => f.write_str(reason),
+            FetchError::Stopped => f.write_str("用户已停止取件"),
         }
     }
 }
@@ -69,30 +78,31 @@ impl std::error::Error for FetchError {}
 /// Consume the job queue, bounding how many jobs fetch at the same time.
 pub async fn scheduler(state: Arc<AppState>, mut receiver: mpsc::Receiver<i64>) {
     while let Some(job_id) = receiver.recv().await {
-        let already_running = {
-            let mut in_flight = state.in_flight.lock().expect("in-flight lock poisoned");
-            !in_flight.insert(job_id)
-        };
-        if already_running {
-            continue;
-        }
-        let permit = match state.fetch_semaphore.clone().acquire_owned().await {
-            Ok(permit) => permit,
-            Err(_) => {
-                state
-                    .in_flight
-                    .lock()
-                    .expect("in-flight lock poisoned")
-                    .remove(&job_id);
-                break;
-            }
+        let Ok(permit) = state.fetch_semaphore.clone().acquire_owned().await else {
+            break;
         };
         let task_state = state.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            let result = fetch_job(&task_state, job_id).await;
-            match &result {
+            let slot = task_state.fetch_controls.slot(job_id);
+            let mut writer = slot.lock().await;
+            let db = task_state.db.clone();
+            match db_task(move || db.set_job_fetching(job_id, Utc::now().timestamp())).await {
+                Ok(true) => (),
+                Ok(false) => return,
+                Err(error) => {
+                    tracing::error!(job = job_id, "cannot claim job: {error}");
+                    return;
+                }
+            }
+            let (signal, mut stop) = Stop::channel();
+            *writer = Some(signal);
+            drop(writer);
+            let result = fetch_job(&task_state, job_id, &mut stop).await;
+            let published = result.is_ok();
+            match result {
                 Ok(()) => tracing::info!(job = job_id, "job published"),
+                Err(FetchError::Stopped) => tracing::info!(job = job_id, "fetch stopped"),
                 Err(error) => {
                     tracing::warn!(job = job_id, "fetch failed: {error}");
                     let now = Utc::now().timestamp();
@@ -102,11 +112,19 @@ pub async fn scheduler(state: Arc<AppState>, mut receiver: mpsc::Receiver<i64>) 
                         .await;
                 }
             }
-            task_state
-                .in_flight
-                .lock()
-                .expect("in-flight lock poisoned")
-                .remove(&job_id);
+            // Closing the receiver acknowledges that no more writes can arrive.
+            drop(stop);
+            drop(slot);
+            if published && task_state.packages.is_some() {
+                match crate::packages::materialize_job(&task_state, job_id).await {
+                    Ok(count) => {
+                        tracing::info!(job = job_id, files = count, "package view materialized")
+                    }
+                    Err(error) => {
+                        tracing::warn!(job = job_id, "package view materialize failed: {error:#}")
+                    }
+                }
+            }
         });
     }
 }
@@ -123,52 +141,41 @@ where
     }
 }
 
-async fn fetch_job(state: &Arc<AppState>, job_id: i64) -> Result<(), FetchError> {
+async fn fetch_job(state: &Arc<AppState>, job_id: i64, stop: &mut Stop) -> Result<(), FetchError> {
     let db = state.db.clone();
-    let Some(job) = db_task(move || db.get_job_unscoped(job_id)).await? else {
-        return Err(FetchError::permanent("任务不存在"));
-    };
-    if matches!(
-        job.status.as_str(),
-        "ready" | "partial" | "removed" | "failed"
-    ) {
-        return Ok(());
-    }
-
-    let now = Utc::now().timestamp();
-    let db = state.db.clone();
-    db_task(move || db.set_job_fetching(job_id, now)).await?;
-
-    let db = state.db.clone();
-    let mut files = db_task(move || db.get_job_files(job_id)).await?;
+    let files = db_task(move || db.get_job_files(job_id)).await?;
     let mut completed_bytes: u64 = files
         .iter()
         .filter(|file| file.status == "done")
         .map(|file| file.size.unwrap_or(0).max(0) as u64)
         .sum();
 
-    for file in files.iter_mut().filter(|file| file.status != "done") {
+    for file in files.iter().filter(|file| file.status != "done") {
+        stop.check()?;
         let file_id = file.id;
         let db = state.db.clone();
         db_task(move || db.set_file_fetching(file_id)).await?;
 
-        match fetch_one(state, job_id, file, completed_bytes).await {
+        match fetch_one(state, file, completed_bytes, stop).await {
             Ok(size) => {
                 completed_bytes = completed_bytes.saturating_add(size);
                 let now = Utc::now().timestamp();
                 let db = state.db.clone();
                 db_task(move || db.set_job_bytes(job_id, completed_bytes, None, now)).await?;
             }
+            Err(FetchError::Stopped) => return Err(FetchError::Stopped),
             Err(error) => {
                 let message = format!("{}：{}", file.path, error);
                 let file_id = file.id;
                 let db = state.db.clone();
                 let failure = message.clone();
-                let _ = db_task(move || db.fail_file(file_id, &failure)).await;
-                let now = Utc::now().timestamp();
-                let db = state.db.clone();
-                let _ = db_task(move || db.fail_job(job_id, &message, now)).await;
-                return Err(error);
+                let _ = db_task(move || {
+                    db.clear_checkpoint(job_id)?;
+                    db.fail_file(file_id, &failure)
+                })
+                .await;
+                let _ = state.storage.discard_partial(job_id);
+                return Err(FetchError::permanent(message));
             }
         }
     }
@@ -190,41 +197,36 @@ async fn fetch_job(state: &Arc<AppState>, job_id: i64) -> Result<(), FetchError>
         .map(|file| file.size.unwrap_or(0).max(0) as u64)
         .sum();
     let nonce = format!("{:016x}", rand::random::<u64>());
+    stop.check()?;
     let published_manifest = manifest_id(job_id, &nonce);
     let now = Utc::now().timestamp();
     let db = state.db.clone();
-    db_task(move || db.publish_job(job_id, &published_manifest, total, now)).await?;
-    if state.packages.is_some() {
-        match crate::packages::materialize_job(state, job_id).await {
-            Ok(count) => tracing::info!(job = job_id, files = count, "package view materialized"),
-            Err(error) => {
-                tracing::warn!(job = job_id, "package view materialize failed: {error:#}")
-            }
-        }
-    }
-    Ok(())
+    db_task(move || db.publish_job(job_id, &published_manifest, total, now)).await
 }
 
 async fn fetch_one(
     state: &Arc<AppState>,
-    job_id: i64,
     file: &JobFileRow,
     completed_base: u64,
+    stop: &mut Stop,
 ) -> Result<u64, FetchError> {
+    let job_id = file.job_id;
     let url = Url::parse(&file.source_url)
         .map_err(|error| FetchError::permanent(format!("源站 URL 无效：{error}")))?;
     let mut connections = state.cfg.source_connections;
     let mut attempt = 1;
     loop {
-        let delay = match try_fetch(state, job_id, file, &url, completed_base, connections).await {
+        let delay = match try_fetch(state, file, &url, completed_base, connections, stop).await {
             Ok(size) => return Ok(size),
-            Err(FetchError::RangeUnsupported(reason)) if connections > 1 => {
+            Err(FetchError::RangeUnsupported(reason)) => {
                 tracing::warn!(
                     job = job_id,
                     file = file.id,
                     reason,
                     "分段取件已中止，重新单连接取件"
                 );
+                let db = state.db.clone();
+                db_task(move || db.clear_checkpoint(job_id)).await?;
                 connections = 1;
                 Duration::ZERO
             }
@@ -243,16 +245,29 @@ async fn fetch_one(
             }
             Err(error) => return Err(error),
         };
-        // A fresh GET may have a different length. Discard both progress counters.
+        // Keep a validated checkpoint through transient errors, even during backoff.
         let file_id = file.id;
         let db = state.db.clone();
-        db_task(move || {
+        let offset = db_task(move || {
+            let offset = db.checkpoint(file_id)?.map_or(0, |prefix| prefix.offset);
             db.set_file_fetching(file_id)?;
-            db.set_job_bytes(job_id, completed_base, None, Utc::now().timestamp())
+            db.set_job_bytes(
+                job_id,
+                completed_base + offset,
+                None,
+                Utc::now().timestamp(),
+            )?;
+            Ok(offset)
         })
         .await?;
+        if offset == 0 {
+            state
+                .storage
+                .discard_partial(job_id)
+                .map_err(FetchError::permanent_io)?;
+        }
         if !delay.is_zero() {
-            tokio::time::sleep(delay).await;
+            stop.until(tokio::time::sleep(delay)).await?;
         }
     }
 }
@@ -262,16 +277,92 @@ fn retry_delay(attempt: u32, retry_after: Option<Duration>) -> Duration {
     backoff + Duration::from_millis(rand::random::<u64>() % 750)
 }
 
+/// Rebuild the streaming hash without loading a large partial file into memory.
+/// A crash during a previous resume can leave extra, uncommitted bytes at EOF.
+async fn restore_prefix(
+    path: &Path,
+    prefix: &Checkpoint,
+    stop: &mut Stop,
+) -> Result<(tokio::fs::File, Sha256), FetchError> {
+    let mut handle = tokio::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .await
+        .map_err(|_| FetchError::RangeUnsupported("无法读取断点文件"))?;
+    let mut hasher = Sha256::new();
+    let mut remaining = prefix.offset;
+    let mut buffer = vec![0; 1024 * 1024];
+    while remaining > 0 {
+        stop.check()?;
+        let len = remaining.min(buffer.len() as u64) as usize;
+        handle
+            .read_exact(&mut buffer[..len])
+            .await
+            .map_err(|_| FetchError::RangeUnsupported("断点文件不完整"))?;
+        hasher.update(&buffer[..len]);
+        remaining -= len as u64;
+    }
+    if hasher.clone().finalize()[..] != prefix.digest {
+        return Err(FetchError::RangeUnsupported("断点文件校验失败"));
+    }
+    handle
+        .set_len(prefix.offset)
+        .await
+        .map_err(FetchError::permanent_io)?;
+    Ok((handle, hasher))
+}
+
 async fn try_fetch(
     state: &Arc<AppState>,
-    job_id: i64,
     file: &JobFileRow,
     url: &Url,
     completed_base: u64,
     connections: usize,
+    stop: &mut Stop,
 ) -> Result<u64, FetchError> {
-    let (source, response) = open_source(state, url, connections).await?;
-    let content_length = response.content_length();
+    let job_id = file.job_id;
+    let file_id = file.id;
+    let temp_path = state.storage.partial_path(job_id);
+    let db = state.db.clone();
+    let mut prefix = db_task(move || db.checkpoint(file_id)).await?;
+    let mut plan = prefix
+        .as_ref()
+        .map(|p| ranges::Plan::resume(p, file, connections))
+        .transpose()?;
+    let mut restored = match &prefix {
+        Some(prefix) => Some(restore_prefix(&temp_path, prefix, stop).await?),
+        None => None,
+    };
+    let (source, response) = stop
+        .until(open_source(state, url, connections, plan.as_ref()))
+        .await??;
+    // A 200 response to If-Range is a complete replacement. Consume that
+    // response directly, without appending to the prefix or requesting it twice.
+    if plan.is_some() && response.status() == StatusCode::OK {
+        drop(restored.take());
+        let db = state.db.clone();
+        db_task(move || {
+            db.clear_checkpoint(job_id)?;
+            db.set_file_fetching(file_id)?;
+            db.set_job_bytes(job_id, completed_base, None, Utc::now().timestamp())
+        })
+        .await?;
+        state
+            .storage
+            .discard_partial(job_id)
+            .map_err(FetchError::permanent_io)?;
+        prefix = None;
+        plan = None;
+    }
+    let offset = prefix.as_ref().map_or(0, |p| p.offset);
+    let content_length = prefix
+        .as_ref()
+        .map(|p| p.total)
+        .or_else(|| response.content_length());
+    let etag = ranges::validator(&response);
+    let resumable =
+        ranges::identity(&response) && (etag.is_some() || file.expected_sha256.is_some());
     let cfg = &state.cfg;
 
     if let Some(length) = content_length {
@@ -283,10 +374,10 @@ async fn try_fetch(
         }
         let db = state.db.clone();
         let usage = db_task(move || db.cache_usage()).await?;
-        if usage.saturating_add(length) > cfg.max_cache_bytes {
+        if usage.saturating_add(length - offset) > cfg.max_cache_bytes {
             return Err(FetchError::quota("服务器缓存总量将超过配额，请先清理"));
         }
-        crate::disk::ensure_space(&cfg.data_dir, length, cfg.min_free_bytes)
+        crate::disk::ensure_space(&cfg.data_dir, length - offset, cfg.min_free_bytes)
             .map_err(FetchError::quota)?;
         let size = i64::try_from(length)
             .map_err(|_| FetchError::quota("源站声明的文件大小超出可记录范围"))?;
@@ -295,20 +386,26 @@ async fn try_fetch(
         db_task(move || db.set_file_size(file_id, size)).await?;
     }
 
-    let mut chunks = ranges::body(&source, response, connections, file).await;
-    let temp_path = state.storage.new_temp_path();
-    let _temp_guard = TempGuard {
-        path: temp_path.clone(),
+    let mut chunks = stop
+        .until(ranges::body(&source, response, connections, file, plan))
+        .await?;
+    let (mut handle, mut hasher) = match restored {
+        Some(pair) => pair,
+        None => {
+            let handle = tokio::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp_path)
+                .await
+                .map_err(FetchError::permanent_io)?;
+            (handle, Sha256::new())
+        }
     };
-    let mut handle = tokio::fs::File::create(&temp_path)
-        .await
-        .map_err(|error| FetchError::permanent(format!("创建临时文件失败：{error}")))?;
-    let mut hasher = Sha256::new();
-    let mut written: u64 = 0;
+    let mut written = offset;
     let mut last_progress = Instant::now();
-    let mut last_space_check: u64 = 0;
+    let mut last_space_check = offset;
 
-    while let Some(chunk) = chunks.next().await {
+    while let Ok(Some(chunk)) = stop.until(chunks.next()).await {
         let chunk = chunk?;
         handle
             .write_all(&chunk)
@@ -343,22 +440,47 @@ async fn try_fetch(
                 .map_err(FetchError::quota)?;
             let db = state.db.clone();
             let usage = db_task(move || db.cache_usage()).await?;
-            if usage.saturating_add(written) > cfg.max_cache_bytes {
+            if usage.saturating_add(written - offset) > cfg.max_cache_bytes {
                 return Err(FetchError::quota("取件过程中缓存总量超过配额，已中止"));
             }
             last_space_check = written;
         }
     }
 
+    drop(chunks);
     handle
         .flush()
         .await
         .map_err(|error| FetchError::permanent(format!("刷写缓存文件失败：{error}")))?;
+    // Cancellation never needs a durable prefix. The controller will unlink
+    // the file after recording the canceled state, including during re-hashing.
+    if stop.canceling() {
+        return Err(FetchError::Stopped);
+    }
     handle
         .sync_all()
         .await
         .map_err(|error| FetchError::permanent(format!("同步缓存文件失败：{error}")))?;
     drop(handle);
+
+    if stop.check().is_err() && content_length != Some(written) {
+        if let Some(total) = content_length.filter(|_| stop.pausing() && resumable && written > 0) {
+            let prefix = Checkpoint {
+                offset: written,
+                total,
+                etag: etag.map(|v| v.as_bytes().to_vec()),
+                digest: hasher.finalize().to_vec(),
+            };
+            let db = state.db.clone();
+            db_task(move || db.save_checkpoint(job_id, file_id, prefix)).await?;
+        } else if stop.pausing() {
+            state
+                .storage
+                .discard_partial(job_id)
+                .map_err(FetchError::permanent_io)?;
+        }
+        return Err(FetchError::Stopped);
+    }
 
     if let Some(expected) = content_length {
         if written != expected {
@@ -434,6 +556,7 @@ async fn open_source<'a>(
     state: &'a AppState,
     initial: &Url,
     connections: usize,
+    resume: Option<&ranges::Plan>,
 ) -> Result<(Source<'a>, Response), FetchError> {
     let mut current = initial.clone();
     for _ in 0..=5 {
@@ -447,11 +570,19 @@ async fn open_source<'a>(
             },
             url: current.clone(),
         };
-        let response = source.request().send().await.map_err(|error| {
+        let request = match resume {
+            Some(plan) => plan.first_request(&source),
+            None => source.request(),
+        };
+        let response = request.send().await.map_err(|error| {
             FetchError::transient(format!("连接源站失败：{}", error.without_url()))
         })?;
         let status = response.status();
         if status == StatusCode::OK {
+            return Ok((source, response));
+        }
+        if let Some(plan) = resume.filter(|_| !status.is_redirection()) {
+            let response = plan.validate_first(&source, response)?;
             return Ok((source, response));
         }
         if status.is_redirection() {
@@ -663,18 +794,6 @@ fn is_public_v4(ip: Ipv4Addr) -> bool {
         return false;
     }
     true
-}
-
-struct TempGuard {
-    path: PathBuf,
-}
-
-impl Drop for TempGuard {
-    fn drop(&mut self) {
-        if self.path.exists() {
-            let _ = std::fs::remove_file(&self.path);
-        }
-    }
 }
 
 #[cfg(test)]
