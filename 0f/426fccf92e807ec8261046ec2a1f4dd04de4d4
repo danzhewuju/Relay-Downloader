@@ -1,0 +1,19 @@
+.github/workflows/release.yml
+  s_ca1ef27cc5ea93::t_5098b2869bf9a4 204
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.4.56-trip",
+  "base_commit_sha": "0f426fccf92e807ec8261046ec2a1f4dd04de4d4",
+  "prompts": {},
+  "sessions": {
+    "s_ca1ef27cc5ea93": {
+      "agent_id": {
+        "tool": "deepseekharness",
+        "id": "session-744007e4-4a48-4eaa-8fbd-bd0f3c313552",
+        "model": "codex/gpt-6.3-astra"
+      },
+      "human_author": "danzhewuju <danyuhao@qq.com>"
+    }
+  }
+}
