@@ -200,13 +200,10 @@ jobs:
         env:
           REF: ${{ steps.image.outputs.ref }}
           IMAGE: ${{ steps.image.outputs.name }}
-          SOURCE_URL: ${{ github.server_url }}/${{ github.repository }}
-          REVISION: ${{ github.sha }}
         run: |
+          # Docker manifest lists do not support annotations. Each image already has source and revision labels.
           docker buildx imagetools create \
             --tag "$REF" \
-            --annotation "org.opencontainers.image.source=$SOURCE_URL" \
-            --annotation "org.opencontainers.image.revision=$REVISION" \
             "$IMAGE:build-${GITHUB_RUN_ID}-amd64" \
             "$IMAGE:build-${GITHUB_RUN_ID}-arm64"
 
