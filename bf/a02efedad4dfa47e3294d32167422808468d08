@@ -1,0 +1,45 @@
+doc/reference.md
+  s_434f1454c8a849::t_377270fa7fd14a 75-77,84
+crates/relay-cli/src/config.rs
+  s_434f1454c8a849::t_5f9ed0db241922 9,23-31,50-52,63,78-79,84,88-93,99-112,120-124,137-147,149,151-175,265-267,278-279,291-302
+  s_434f1454c8a849::t_90fb1e32322e08 148,150
+  s_434f1454c8a849::t_9ed980b0402e2b 274-277
+crates/relay-cli/src/commands.rs
+  s_434f1454c8a849::t_d25f672083c1ff 1284,1287,1294
+  s_434f1454c8a849::t_45a2543db710b4 36-38,133-151,155-160,164-165,171,186-193,222-229,352-359
+  s_434f1454c8a849::t_06ef69c6e38d9a 1228-1233,1245,1249-1253,1264-1268,1271-1283,1285-1286,1288-1293,1295-1296,1302-1304,1325-1326,1352-1357,1393-1394
+  s_434f1454c8a849::t_065c07f3c4e363 1269-1270
+  s_434f1454c8a849::t_9ed980b0402e2b 1297-1298
+crates/relay-cli/src/main.rs
+  s_434f1454c8a849::t_fa6a3fca1663ab 312-329
+  s_434f1454c8a849::t_bb99da96bdbf6c 37-45,207-209
+Cargo.toml
+  s_434f1454c8a849::t_5f9ed0db241922 41
+crates/relay-cli/Cargo.toml
+  s_434f1454c8a849::t_36ad4c03b3fcd0 16
+crates/relay-cli/src/api.rs
+  s_434f1454c8a849::t_06339701b3bd0e 15-16,109-119,144-147,149-156,370-394,396-412,421-439
+  s_434f1454c8a849::t_bf775e29ea6668 148
+  s_434f1454c8a849::t_36ad4c03b3fcd0 395,413-415
+  s_434f1454c8a849::t_6750fcac61b970 418-420
+  s_434f1454c8a849::t_81c96dd035db6f 416-417
+crates/relay-cli/src/commands/session_tests.rs
+  s_434f1454c8a849::t_fa6a3fca1663ab 127-157
+  s_434f1454c8a849::t_bb99da96bdbf6c 22-24
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.4.56-trip",
+  "base_commit_sha": "bfa02efedad4dfa47e3294d32167422808468d08",
+  "prompts": {},
+  "sessions": {
+    "s_434f1454c8a849": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a29848-6a71-7a22-b9d3-a1cb7409fd4e",
+        "model": "codex/gpt-6.3-astra"
+      },
+      "human_author": "danzhewuju <danyuhao@qq.com>"
+    }
+  }
+}
