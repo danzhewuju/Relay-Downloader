@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use relay_protocol::{DEFAULT_CHUNK_BYTES, DEFAULT_JOBS, MAX_CHUNK_BYTES, MAX_JOBS};
 use serde::{Deserialize, Serialize};
+use url::Url;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
@@ -19,6 +20,15 @@ pub struct Config {
     pub jobs: usize,
     #[serde(default = "default_chunk_mb")]
     pub chunk_mb: u64,
+    /// Proxy URL used for all client-to-relay requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<String>,
+    /// Optional Basic authentication username for the proxy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_username: Option<String>,
+    /// Optional Basic authentication password for the proxy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_password: Option<String>,
 }
 
 fn default_jobs() -> usize {
@@ -37,6 +47,9 @@ impl Default for Config {
             download_dir: default_download_dir(),
             jobs: DEFAULT_JOBS,
             chunk_mb: default_chunk_mb(),
+            proxy: None,
+            proxy_username: None,
+            proxy_password: None,
         }
     }
 }
@@ -47,9 +60,7 @@ impl Config {
             Ok(text) => {
                 let mut config: Config = toml::from_str(&text)
                     .with_context(|| format!("配置文件格式错误：{}", path.display()))?;
-                config.server = config.server.trim().trim_end_matches('/').to_owned();
-                config.username = config.username.trim().to_owned();
-                config.validate()?;
+                config.normalize()?;
                 Ok(config)
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -64,18 +75,39 @@ impl Config {
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
-        self.validate()?;
+        let mut config = self.clone();
+        config.normalize()?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("无法创建配置目录 {}", parent.display()))?;
         }
-        let text = toml::to_string_pretty(self).context("序列化配置失败")?;
+        let text = toml::to_string_pretty(&config).context("序列化配置失败")?;
         let temporary = path.with_extension("tmp");
         std::fs::write(&temporary, text)
             .with_context(|| format!("无法写入 {}", temporary.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600))
+                .with_context(|| format!("无法保护配置文件 {}", temporary.display()))?;
+        }
         std::fs::rename(&temporary, path)
             .with_context(|| format!("无法保存配置文件 {}", path.display()))?;
         Ok(())
+    }
+
+    pub fn normalize(&mut self) -> Result<()> {
+        self.server = self.server.trim().trim_end_matches('/').to_owned();
+        self.username = self.username.trim().to_owned();
+        let (proxy, username, password) = normalize_proxy_settings(
+            self.proxy.as_deref(),
+            self.proxy_username.as_deref(),
+            self.proxy_password.as_deref(),
+        )?;
+        self.proxy = proxy;
+        self.proxy_username = username;
+        self.proxy_password = password;
+        self.validate()
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -85,6 +117,11 @@ impl Config {
         if self.chunk_mb == 0 || self.chunk_mb > MAX_CHUNK_BYTES / 1_000_000 {
             bail!("chunk_mb 必须在 1-{} 之间", MAX_CHUNK_BYTES / 1_000_000);
         }
+        normalize_proxy_settings(
+            self.proxy.as_deref(),
+            self.proxy_username.as_deref(),
+            self.proxy_password.as_deref(),
+        )?;
         Ok(())
     }
 
@@ -95,6 +132,45 @@ impl Config {
     pub fn is_configured(&self) -> bool {
         !self.server.is_empty() && !self.username.is_empty()
     }
+}
+
+/// Normalize and validate the proxy settings used by the CLI and HTTP client.
+pub fn normalize_proxy_settings(
+    proxy: Option<&str>,
+    username: Option<&str>,
+    password: Option<&str>,
+) -> Result<(Option<String>, Option<String>, Option<String>)> {
+    let proxy = proxy
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToOwned::to_owned);
+    if let Some(proxy) = &proxy {
+        let parsed = Url::parse(proxy).context("代理地址无效")?;
+        if parsed.host_str().is_none() {
+            bail!("代理地址缺少主机名");
+        }
+        match parsed.scheme() {
+            "http" | "https" | "socks4" | "socks4a" | "socks5" | "socks5h" => {}
+            other => bail!(
+                "不支持的代理协议 {other}，请使用 http、https、socks4、socks4a、socks5 或 socks5h"
+            ),
+        }
+    }
+
+    let username = username
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToOwned::to_owned);
+    let password = password
+        .filter(|value| !value.is_empty())
+        .map(ToOwned::to_owned);
+    if username.is_some() != password.is_some() {
+        bail!("代理用户名和代理密码必须同时配置");
+    }
+    if proxy.is_none() && (username.is_some() || password.is_some()) {
+        bail!("配置代理认证前请先配置代理地址");
+    }
+    Ok((proxy, username, password))
 }
 
 pub fn resolve_config_path(explicit: Option<&Path>) -> Result<PathBuf> {
@@ -186,12 +262,21 @@ mod tests {
         config.download_dir = PathBuf::from(r"D:\Models");
         config.jobs = 8;
         config.chunk_mb = 2;
+        config.proxy = Some("socks5://proxy.example.org:1080".into());
+        config.proxy_username = Some("demo-proxy".into());
+        config.proxy_password = Some("secret".into());
         config.save(&path).unwrap();
         let loaded = Config::load(&path).unwrap();
         assert_eq!(loaded.server, config.server);
         assert_eq!(loaded.username, "demo");
         assert_eq!(loaded.jobs, 8);
         assert_eq!(loaded.chunk_mb, 2);
+        assert_eq!(
+            loaded.proxy.as_deref(),
+            Some("socks5://proxy.example.org:1080")
+        );
+        assert_eq!(loaded.proxy_username.as_deref(), Some("demo-proxy"));
+        assert_eq!(loaded.proxy_password.as_deref(), Some("secret"));
     }
 
     #[test]
@@ -201,6 +286,20 @@ mod tests {
         assert!(config.validate().is_err());
         config.jobs = 16;
         config.chunk_mb = 999;
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn validates_proxy_schemes_and_credentials_as_a_pair() {
+        let mut config = Config::default();
+        config.proxy = Some("http://proxy.example.org:8080".into());
+        config.proxy_username = Some("demo".into());
+        assert!(config.validate().is_err());
+
+        config.proxy_password = Some("secret".into());
+        assert!(config.validate().is_ok());
+
+        config.proxy = Some("ftp://proxy.example.org:21".into());
         assert!(config.validate().is_err());
     }
 }

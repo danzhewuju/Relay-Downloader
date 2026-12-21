@@ -72,11 +72,16 @@ username = "demo"
 download_dir = 'D:\Downloads'
 jobs = 16
 chunk_mb = 4
+proxy = "http://127.0.0.1:7890"        # 也支持 https://、socks5://、socks5h://
+proxy_username = "proxy-user"          # 可选，和 proxy_password 成对配置
+proxy_password = "proxy-secret"        # 会写入配置文件，请保护配置文件权限
 ```
 
 优先级：**本次命令行参数 > 用户配置 > 内置默认值**。会话令牌不写入 TOML；没有可用凭据库时不会退化为明文文件，而只在当前交互进程内存中保留。`--config <路径>` 可临时指定配置文件。
 
 `--server` 或 `--username` 指定的身份仅本次生效。要永久切换，直接运行 `relay config` 或在主菜单选择 `4`。回车沿用当前设置，输入 `/cancel` 放弃修改。切换服务器或账号时先验证登录，失败则继续使用原配置。
+
+代理配置作用于客户端访问 Relay 服务端的所有请求，包括登录、任务控制和下载。`--proxy`、`--proxy-username`、`--proxy-password` 可以临时覆盖配置文件中的对应值，覆盖不会写回配置。代理认证使用 HTTP Basic 认证，代理地址也可以直接携带 URL 用户信息。
 
 ## 服务端环境变量
 

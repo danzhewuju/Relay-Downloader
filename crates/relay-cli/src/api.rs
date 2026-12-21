@@ -12,6 +12,8 @@ use reqwest::header::{ACCEPT_ENCODING, RANGE};
 use reqwest::{Client, RequestBuilder, Response, StatusCode};
 use url::Url;
 
+use crate::config::normalize_proxy_settings;
+
 #[derive(Debug, Clone)]
 pub struct ApiError {
     pub status: Option<StatusCode>,
@@ -104,6 +106,17 @@ pub struct ApiClient {
 
 impl ApiClient {
     pub fn new(server: &str, token: Option<String>, concurrency: usize) -> Result<Self> {
+        Self::new_with_proxy(server, token, concurrency, None, None, None)
+    }
+
+    pub fn new_with_proxy(
+        server: &str,
+        token: Option<String>,
+        concurrency: usize,
+        proxy: Option<&str>,
+        proxy_username: Option<&str>,
+        proxy_password: Option<&str>,
+    ) -> Result<Self> {
         let trimmed = server.trim().trim_end_matches('/');
         if trimmed.is_empty() {
             bail!("服务器地址为空");
@@ -128,7 +141,19 @@ impl ApiClient {
             }
             other => bail!("不支持的服务器协议 {other}，请使用 http 或 https"),
         }
-        let client = Client::builder()
+        let (proxy, proxy_username, proxy_password) =
+            normalize_proxy_settings(proxy, proxy_username, proxy_password)?;
+        let mut builder = Client::builder();
+        if let Some(proxy_url) = proxy.as_deref() {
+            let mut configured_proxy = reqwest::Proxy::all(proxy_url).context("创建代理失败")?;
+            if let (Some(username), Some(password)) =
+                (proxy_username.as_deref(), proxy_password.as_deref())
+            {
+                configured_proxy = configured_proxy.basic_auth(username, password);
+            }
+            builder = builder.proxy(configured_proxy);
+        }
+        let client = builder
             .http1_only()
             .pool_max_idle_per_host(concurrency.max(1))
             .connect_timeout(Duration::from_secs(15))
@@ -341,5 +366,76 @@ mod tests {
         assert!(ApiClient::new("http://relay.example.org:8080", None, 4).is_ok());
         assert!(ApiClient::new("https://relay.example.org", None, 4).is_ok());
         assert!(ApiClient::new("ftp://relay.example.org", None, 4).is_err());
+    }
+
+    #[test]
+    fn accepts_authenticated_http_and_socks_proxies() {
+        assert!(ApiClient::new_with_proxy(
+            "https://relay.example.org",
+            None,
+            4,
+            Some("http://proxy.example.org:8080"),
+            Some("demo"),
+            Some("secret"),
+        )
+        .is_ok());
+        assert!(ApiClient::new_with_proxy(
+            "https://relay.example.org",
+            None,
+            4,
+            Some("socks5h://proxy.example.org:1080"),
+            None,
+            None,
+        )
+        .is_ok());
+    }
+
+    #[tokio::test]
+    async fn sends_basic_auth_to_an_authenticated_http_proxy() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let proxy = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0u8; 1024];
+            loop {
+                let count = stream.read(&mut buffer).await.unwrap();
+                assert!(count > 0, "proxy connection closed before request headers");
+                request.extend_from_slice(&buffer[..count]);
+                if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let request = String::from_utf8(request).unwrap();
+            let expected = format!(
+                "proxy-authorization: basic {}",
+                STANDARD.encode("alice:secret")
+            )
+            .to_ascii_lowercase();
+            assert!(request
+                .lines()
+                .any(|line| line.to_ascii_lowercase() == expected));
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+        });
+
+        let proxy_url = format!("http://{address}");
+        let api = ApiClient::new_with_proxy(
+            "http://relay.example.org",
+            None,
+            1,
+            Some(&proxy_url),
+            Some("alice"),
+            Some("secret"),
+        )
+        .unwrap();
+        let response = api.client.get("http://example.org/").send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        proxy.await.unwrap();
     }
 }

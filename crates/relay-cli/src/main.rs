@@ -34,6 +34,15 @@ struct Cli {
     /// 本次运行覆盖配置中的用户名（不写入配置）
     #[arg(long, global = true, value_name = "用户名")]
     username: Option<String>,
+    /// 本次运行覆盖配置中的代理地址（不写入配置）
+    #[arg(long, global = true, value_name = "URL")]
+    proxy: Option<String>,
+    /// 本次运行覆盖配置中的代理用户名（不写入配置）
+    #[arg(long, global = true, value_name = "用户名")]
+    proxy_username: Option<String>,
+    /// 本次运行覆盖配置中的代理密码（不写入配置）
+    #[arg(long, global = true, value_name = "密码")]
+    proxy_password: Option<String>,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -195,6 +204,9 @@ async fn main() {
         config: cli.config,
         server: cli.server,
         username: cli.username,
+        proxy: cli.proxy,
+        proxy_username: cli.proxy_username,
+        proxy_password: cli.proxy_password,
     };
     let action = cli.command.map(Action::from).unwrap_or(Action::Menu);
     match commands::run(action, globals).await {
@@ -296,5 +308,23 @@ mod tests {
                 assert_eq!(parsed.is_ok(), (1..=max).contains(&n), "{args:?} {n}");
             }
         }
+    }
+
+    #[test]
+    fn parses_proxy_overrides_as_global_options() {
+        let cli = Cli::try_parse_from([
+            "relay",
+            "--proxy",
+            "http://127.0.0.1:7890",
+            "--proxy-username",
+            "proxy-user",
+            "--proxy-password",
+            "proxy-password",
+            "jobs",
+        ])
+        .unwrap();
+        assert_eq!(cli.proxy.as_deref(), Some("http://127.0.0.1:7890"));
+        assert_eq!(cli.proxy_username.as_deref(), Some("proxy-user"));
+        assert_eq!(cli.proxy_password.as_deref(), Some("proxy-password"));
     }
 }

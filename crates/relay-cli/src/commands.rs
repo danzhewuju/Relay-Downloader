@@ -33,6 +33,9 @@ pub struct Globals {
     pub config: Option<PathBuf>,
     pub server: Option<String>,
     pub username: Option<String>,
+    pub proxy: Option<String>,
+    pub proxy_username: Option<String>,
+    pub proxy_password: Option<String>,
 }
 
 #[derive(Debug)]
@@ -127,22 +130,45 @@ fn load_config(globals: &Globals) -> Result<(Config, PathBuf)> {
     if let Some(username) = &globals.username {
         config.username = username.trim().to_owned();
     }
+    if globals.proxy.is_some()
+        || globals.proxy_username.is_some()
+        || globals.proxy_password.is_some()
+    {
+        let (proxy, username, password) = config::normalize_proxy_settings(
+            globals.proxy.as_deref().or(config.proxy.as_deref()),
+            globals
+                .proxy_username
+                .as_deref()
+                .or(config.proxy_username.as_deref()),
+            globals
+                .proxy_password
+                .as_deref()
+                .or(config.proxy_password.as_deref()),
+        )?;
+        config.proxy = proxy;
+        config.proxy_username = username;
+        config.proxy_password = password;
+    }
     Ok((config, path))
 }
 
-fn temporary_identity(globals: &Globals) -> bool {
-    globals.server.is_some() || globals.username.is_some()
+fn temporary_overrides(globals: &Globals) -> bool {
+    globals.server.is_some()
+        || globals.username.is_some()
+        || globals.proxy.is_some()
+        || globals.proxy_username.is_some()
+        || globals.proxy_password.is_some()
 }
 
 fn save_config(globals: &Globals, config: &Config, path: &Path) -> Result<()> {
-    if temporary_identity(globals) {
-        // Never combine a temporary server with a persistent account, or vice versa.
+    if temporary_overrides(globals) {
+        // Never persist command-line identity or proxy overrides.
         let mut saved = Config::load(path)?;
         saved.download_dir.clone_from(&config.download_dir);
         saved.jobs = config.jobs;
         saved.chunk_mb = config.chunk_mb;
         saved.save(path)?;
-        println!("已保存下载设置。临时服务器和账号仅本次生效。");
+        println!("已保存下载设置。命令行指定的身份和代理仅本次生效。");
     } else {
         config.save(path)?;
         println!("配置已保存：{}", path.display());
@@ -157,7 +183,14 @@ fn ensure_configured(config: &mut Config) -> Result<()> {
     if config.server.trim().is_empty() {
         loop {
             let server = ui::read_line("服务器地址（如 https://relay.example.org）", None)?;
-            match ApiClient::new(&server, None, config.jobs) {
+            match ApiClient::new_with_proxy(
+                &server,
+                None,
+                config.jobs,
+                config.proxy.as_deref(),
+                config.proxy_username.as_deref(),
+                config.proxy_password.as_deref(),
+            ) {
                 Ok(_) => {
                     config.server = server.trim().trim_end_matches('/').to_owned();
                     break;
@@ -186,7 +219,14 @@ fn ensure_configured(config: &mut Config) -> Result<()> {
 async fn authenticate(config: &Config, interactive: bool) -> Result<(ApiClient, bool)> {
     let store = CredentialStore::new();
     let token = store.get(&config.server, &config.username);
-    let mut api = ApiClient::new(&config.server, token, config.jobs)?;
+    let mut api = ApiClient::new_with_proxy(
+        &config.server,
+        token,
+        config.jobs,
+        config.proxy.as_deref(),
+        config.proxy_username.as_deref(),
+        config.proxy_password.as_deref(),
+    )?;
     if api.has_token() {
         match api.list_files(None, 1, None).await {
             Ok(_) => return Ok((api, true)),
@@ -309,7 +349,14 @@ async fn logout(globals: &Globals) -> Result<i32> {
         println!("没有保存的会话（{} @ {}）", config.username, config.server);
         return Ok(0);
     };
-    let api = ApiClient::new(&config.server, Some(token), config.jobs)?;
+    let api = ApiClient::new_with_proxy(
+        &config.server,
+        Some(token),
+        config.jobs,
+        config.proxy.as_deref(),
+        config.proxy_username.as_deref(),
+        config.proxy_password.as_deref(),
+    )?;
     revoke_session(&api, &config, true).await?;
     Ok(0)
 }
@@ -1178,6 +1225,12 @@ async fn config_command(globals: &Globals, show: bool) -> Result<i32> {
     if !interactive {
         println!("server = {:?}", config.server);
         println!("username = {:?}", config.username);
+        println!("proxy = {:?}", config.proxy);
+        println!("proxy_username = {:?}", config.proxy_username);
+        println!(
+            "proxy_password = {:?}",
+            config.proxy_password.as_ref().map(|_| "******")
+        );
         println!("download_dir = {:?}", config.download_dir.display());
         println!("jobs = {}", config.jobs);
         println!("chunk_mb = {}", config.chunk_mb);
@@ -1189,10 +1242,15 @@ async fn config_command(globals: &Globals, show: bool) -> Result<i32> {
 }
 
 fn read_settings(current: &Config) -> Result<Option<Config>> {
-    println!("回车沿用当前值，输入 /cancel 取消本次修改。");
+    println!("回车沿用当前值，输入 /cancel 取消本次修改，代理地址输入 /clear 可清除代理。");
     let mut values = [
         ("服务器地址", current.server.clone()),
         ("用户名", current.username.clone()),
+        ("代理地址", current.proxy.clone().unwrap_or_default()),
+        (
+            "代理用户名",
+            current.proxy_username.clone().unwrap_or_default(),
+        ),
         ("默认下载目录", current.download_dir.display().to_string()),
         ("并发数", current.jobs.to_string()),
         ("分段大小 (MB)", current.chunk_mb.to_string()),
@@ -1203,10 +1261,47 @@ fn read_settings(current: &Config) -> Result<Option<Config>> {
             return Ok(None);
         }
     }
-    let [(_, server), (_, username), (_, dir), (_, jobs), (_, chunk)] = values;
+    let [(_, server), (_, username), (_, proxy), (_, proxy_username), (_, dir), (_, jobs), (_, chunk)] =
+        values;
+    let proxy_input = proxy.trim();
+    let proxy = if proxy_input == "/clear" {
+        None
+    } else if proxy_input.is_empty() {
+        None
+    } else {
+        Some(proxy_input)
+    };
+    let proxy_username = if proxy.is_some() {
+        Some(proxy_username.trim())
+    } else {
+        None
+    };
+    let proxy_password = if proxy.is_none() {
+        None
+    } else if current.proxy_password.is_some() {
+        let password = ui::read_password("代理密码（回车沿用当前，输入 /clear 清除）")?;
+        match password.as_str() {
+            "" => current.proxy_password.clone(),
+            "/clear" => None,
+            "/cancel" => return Ok(None),
+            _ => Some(password),
+        }
+    } else {
+        let password = ui::read_password("代理密码（无代理认证可直接回车）")?;
+        match password.as_str() {
+            "" => None,
+            "/cancel" => return Ok(None),
+            _ => Some(password),
+        }
+    };
+    let (proxy, proxy_username, proxy_password) =
+        config::normalize_proxy_settings(proxy, proxy_username, proxy_password.as_deref())?;
     let draft = Config {
         server: server.trim_end_matches('/').to_owned(),
         username,
+        proxy,
+        proxy_username,
+        proxy_password,
         download_dir: PathBuf::from(dir),
         jobs: jobs.parse().context("并发数必须是整数")?,
         chunk_mb: chunk.parse().context("分段大小必须是整数")?,
@@ -1227,8 +1322,8 @@ async fn edit_config(
     path: &Path,
     session: Option<&mut Session>,
 ) -> Result<()> {
-    if temporary_identity(globals) {
-        println!("本次使用了命令行指定的身份，仅下载设置会写入配置文件。");
+    if temporary_overrides(globals) {
+        println!("本次使用了命令行指定的身份或代理，仅下载设置会写入配置文件。");
     }
     let Some(draft) = read_settings(current)? else {
         println!("已取消，设置未变更。");
@@ -1254,7 +1349,12 @@ async fn apply_settings(
     session: Option<&mut Session>,
     verify: impl std::future::Future<Output = Result<(ApiClient, bool)>>,
 ) -> Result<()> {
-    let connection = if current.server != draft.server || current.username != draft.username {
+    let connection = if current.server != draft.server
+        || current.username != draft.username
+        || current.proxy != draft.proxy
+        || current.proxy_username != draft.proxy_username
+        || current.proxy_password != draft.proxy_password
+    {
         Some(verify.await?)
     } else {
         None
@@ -1290,8 +1390,8 @@ async fn menu_loop(mut session: Session, globals: &Globals) -> Result<i32> {
             session.config.username,
             session.api.server()
         );
-        if temporary_identity(globals) {
-            println!("临时身份仅本次生效。");
+        if temporary_overrides(globals) {
+            println!("命令行指定的身份或代理仅本次生效。");
         }
         println!(
             "默认下载目录：{}\n",

@@ -19,6 +19,9 @@ fn temporary_overrides_never_replace_the_saved_identity() {
             config: Some(path.clone()),
             server: server.then(|| "https://temporary.example.org/".into()),
             username: username.then(|| "temporary".into()),
+            proxy: None,
+            proxy_username: None,
+            proxy_password: None,
         };
         let (mut draft, _) = load_config(&globals).unwrap();
         assert_eq!(draft.server != original.server, server);
@@ -120,4 +123,35 @@ async fn download_only_changes_do_not_request_login() {
     .await
     .unwrap();
     assert_eq!(Config::load(&path).unwrap().jobs, 2);
+}
+
+#[test]
+fn temporary_proxy_overrides_do_not_replace_saved_proxy_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let mut original = settings();
+    original.proxy = Some("http://saved-proxy.example.org:8080".into());
+    original.proxy_username = Some("saved-user".into());
+    original.proxy_password = Some("saved-password".into());
+    original.save(&path).unwrap();
+
+    let globals = Globals {
+        config: Some(path.clone()),
+        proxy: Some("socks5://temporary-proxy.example.org:1080".into()),
+        proxy_username: Some("temporary-user".into()),
+        proxy_password: Some("temporary-password".into()),
+        ..Globals::default()
+    };
+    let (draft, _) = load_config(&globals).unwrap();
+    assert_eq!(
+        draft.proxy.as_deref(),
+        Some("socks5://temporary-proxy.example.org:1080")
+    );
+    assert_eq!(draft.proxy_username.as_deref(), Some("temporary-user"));
+
+    save_config(&globals, &draft, &path).unwrap();
+    let saved = Config::load(&path).unwrap();
+    assert_eq!(saved.proxy, original.proxy);
+    assert_eq!(saved.proxy_username, original.proxy_username);
+    assert_eq!(saved.proxy_password, original.proxy_password);
 }
